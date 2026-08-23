@@ -724,12 +724,12 @@ function paint(d) {
 
   const up = d.hosts.filter(v => v.reachable)
   const decorated = d.hosts.map(v => { const st = stateOf(v); return { v, st, att: attentionOf(v, st) } })
-  // Order by what you should look at, then by name so a machine never jumps
-  // around between polls: needs-you, then working, then the quiet ones.
-  // A pure severity sort makes rows swap positions under the cursor mid-click.
-  const rank = o => o.att ? 0 : (o.st === 'working' ? 1 : 2)
+  // Fixed numeric order by machine name (w1, w2, ... w15), always. The old
+  // needs-you/working/quiet grouping made rows shuffle between polls and put
+  // w11-w15 in the middle of the list (Bek, 2026-08-22). Attention still
+  // surfaces via the row highlight and the "N need you" header count.
   const order = [...decorated].sort((a, b) =>
-    rank(a) - rank(b) || a.v.host.localeCompare(b.v.host, undefined, { numeric: true }))
+    a.v.host.localeCompare(b.v.host, undefined, { numeric: true }))
   const attN = order.filter(o => o.att).length
 
   const starved = up.filter(v => v.memPct >= TUNE.memBadPct)
