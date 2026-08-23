@@ -1300,6 +1300,10 @@ Rules for "summary":
 - 14 words maximum, present tense, plain ASCII, no emoji, no trailing period.
 - Name the concrete subject: the file, service, feature or command. Say
   "rewriting the retry loop in queue/worker.ts", never "processing code".
+- Summarize ONLY the LATEST EXCHANGE: the newest human request and what the
+  agent did about it. Earlier milestones are background, never the summary -
+  a session that merged an engine an hour ago and is now debugging a call
+  must read as debugging the call.
 - Describe what the session is doing now, or last did if it has stopped.
 - Never mention the transcript, the model, or that you are summarizing.
 
@@ -1340,7 +1344,12 @@ def build_digest(f, state, activity=""):
         parts.append("Still in flight right now: " + activity)
     if f["queued"]:
         parts.append("Queued by the human: " + f["queued"])
-    parts.append("--- last turns (oldest first) ---")
+    # Recency-first: the last few turns arrive in full, everything older is a
+    # thin background strip. With 15 evenly-weighted turns the model summarized
+    # the ARC of the session ("engine merged and dark-deployed") while the tip
+    # was a callbench run it never mentioned (sp-w10, 2026-08-22 - Bek: "latest
+    # messages should be emphasized").
+    turns = []
     for who, body in f["turns"][-MAX_TURNS:]:
         # Same cleaned view Fix 1 records into `task`, applied again here so the
         # summarizer input can never be a pasted call transcript even if a future
@@ -1349,6 +1358,16 @@ def build_digest(f, state, activity=""):
         # AF_SUMMARY_PROVIDER on later cannot make the model summarize the paste.
         if who == "human" and looks_like_pasted_conversation(body):
             continue
+        turns.append((who, body))
+    RECENT = 4
+    older, recent = turns[:-RECENT], turns[-RECENT:]
+    if older:
+        parts.append("--- earlier in the session (background only, do NOT summarize this) ---")
+        for who, body in older:
+            tag = {"human": "HUMAN", "agent": "AGENT", "tool": "TOOL "}.get(who, "OTHER")
+            parts.append("%s: %s" % (tag, body[:150]))
+    parts.append("--- LATEST EXCHANGE (this is what the summary must describe) ---")
+    for who, body in recent:
         tag = {"human": "HUMAN", "agent": "AGENT", "tool": "TOOL "}.get(who, "OTHER")
         parts.append("%s: %s" % (tag, body[:600]))
     if f["last_error"]:
