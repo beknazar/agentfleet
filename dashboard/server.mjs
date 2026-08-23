@@ -33,6 +33,9 @@
 //     "state":   "working",       // working | waiting_for_human | blocked
 //                                 // | error | idle | done | unknown
 //     "needs":   "",              // what it needs from you, "" if nothing
+//     "lane":    "infra",         // deal | fundraise | gtm | infra | legal |
+//                                 // hiring | ops | research | ""
+//     "keywords": ["agentfleet", "status.json", "infra"],
 //     "task":    "extend the dashboard server",   // the standing ask
 //     "tool":    "Edit",          // last tool used
 //     "idleSec": 12,              // seconds since the transcript last moved
@@ -54,7 +57,7 @@ import { execFile } from 'node:child_process'
 import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises'
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 const DIR = dirname(fileURLToPath(import.meta.url))
 const ROOT = process.env.AF_DIR || dirname(DIR)
@@ -299,6 +302,15 @@ const safeEq = (given, want) => {
   const a = Buffer.from(String(given || '')), b = Buffer.from(String(want || ''))
   return a.length > 0 && a.length === b.length && timingSafeEqual(a, b)
 }
+export function searchBearerMatches(raw, password) {
+  if (typeof raw !== 'string') return false
+  const match = /^Bearer ([^\r\n]+)$/.exec(raw)
+  return Boolean(match && safeEq(match[1], password))
+}
+export function searchBearerAuthorized(method, pathname, raw, password) {
+  return method === 'GET' && pathname === '/api/search'
+    && searchBearerMatches(raw, password)
+}
 function cookieOk(raw = '') {
   const v = /(?:^|;\s*)agentfleet=([^;]+)/.exec(raw)?.[1]
   if (!v) return false
@@ -447,6 +459,7 @@ let PROBE = ''
 // guess a state we were not told. Without this a hallucinated field name
 // silently blanks a row, or a 50KB "summary" lands in the page.
 const STATES = ['working', 'waiting_for_human', 'blocked', 'error', 'idle', 'done', 'unknown']
+const LANES = new Set(['deal', 'fundraise', 'gtm', 'infra', 'legal', 'hiring', 'ops', 'research', ''])
 const STATE_ALIAS = {
   running: 'working', busy: 'working', active: 'working', thinking: 'working',
   waiting: 'waiting_for_human', waiting_for_input: 'waiting_for_human', needs_input: 'waiting_for_human',
@@ -457,6 +470,20 @@ const STATE_ALIAS = {
 const flat = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n)
 const count = v => Number.isFinite(Number(v)) ? Math.max(0, Math.min(999, Math.round(Number(v)))) : 0
 const obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+const foldSearch = value => String(value ?? '').normalize('NFKD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^\x00-\x7F]/g, ' ')
+  .toLowerCase().replace(/\s+/g, ' ').trim()
+const normKeywords = values => {
+  const out = [], seen = new Set()
+  for (const value of (Array.isArray(values) ? values : [])) {
+    if (typeof value !== 'string') continue
+    const keyword = foldSearch(value).slice(0, 32).trim()
+    if (!keyword || seen.has(keyword)) continue
+    seen.add(keyword); out.push(keyword)
+    if (out.length === 15) break
+  }
+  return out
+}
 function normSummary(raw) {
   const o = obj(raw), t = obj(o.tasks), a = obj(o.agents)
   const pick = (...keys) => {
@@ -471,11 +498,15 @@ function normSummary(raw) {
     : (Object.prototype.hasOwnProperty.call(STATE_ALIAS, state) ? STATE_ALIAS[state] : 'unknown')
   let needs = pick('needs', 'need', 'needsHuman', 'needs_human', 'ask', 'question')
   if (!needs && (o.needs === true || o.needsHuman === true)) needs = 'unspecified'
+  const laneValue = foldSearch(o.lane)
+  const lane = LANES.has(laneValue) ? laneValue : ''
   const num = v => Number.isFinite(Number(v)) ? Math.max(0, Math.round(Number(v))) : 0
   return {
     summary: flat(pick('summary', 'headline', 'doing'), 220),
     state,
     needs: flat(needs, 220),
+    lane,
+    keywords: normKeywords(o.keywords),
     task: flat(pick('task', 'prompt', 'goal'), 220),
     tool: flat(pick('tool', 'lastTool'), 60),
     idleSec: num(o.idleSec ?? o.idle_sec ?? o.idle),
@@ -505,7 +536,7 @@ function normSummary(raw) {
   }
 }
 const EMPTY_SUMMARY = {
-  summary: '', state: 'unknown', needs: '', task: '', tool: '', idleSec: 0,
+  summary: '', state: 'unknown', needs: '', lane: '', keywords: [], task: '', tool: '', idleSec: 0,
   activity: '', shells: 0, tasks: { done: 0, inProgress: 0, open: 0 },
   hasLiveAgent: null, agentProcs: null, lastInstruction: '', lastInstructionAgeSec: null,
   agents: { running: 0, finished: 0, names: [] },
@@ -634,6 +665,93 @@ async function fleet(force = false) {
     }
   })()
   return cache.inflight
+}
+
+// Search stays on the fleet snapshot because an operator query must never pay
+// for SSH. The next ordinary fleet poll refreshes the same rows this scans.
+const SEARCH_FIELDS = ['host', 'lane', 'summary', 'needs', 'keywords', 'task', 'lastInstruction', 'state']
+const SEARCH_SCORE = {
+  exactKeyword: 100, host: 80, lane: 60, partialKeyword: 50,
+  summary: 40, needs: 40, state: 30, task: 20, lastInstruction: 20,
+}
+// Every word prefix is also a substring after folding, so one primitive covers
+// both match forms without tokenizing the same field for every query term.
+const textMatches = (text, term) => text.includes(term)
+
+function hostAliases(value) {
+  const host = foldSearch(value).replace(/\s+/g, '')
+  const aliases = new Set([host, host.replace(/[^a-z0-9]/g, '')])
+  const numbered = /^(.*?)[-_.]?w(\d+)$/.exec(host)
+  if (numbered) {
+    const stem = numbered[1].replace(/[-_.]+$/g, '')
+    if (stem) aliases.add(stem + numbered[2])
+    aliases.add('w' + numbered[2])
+    aliases.add(numbered[2])
+  } else {
+    const suffix = /(\d+)$/.exec(host)
+    if (suffix) aliases.add(suffix[1])
+  }
+  return [...aliases].filter(Boolean)
+}
+
+export function searchSnapshot(snapshot, rawQ = '') {
+  const q = String(rawQ ?? '')
+  const normalized = foldSearch(q)
+  const terms = [...new Set(normalized.split(/\s+/).filter(Boolean))]
+  const machines = Array.isArray(snapshot) ? snapshot
+    : (Array.isArray(snapshot?.vms) ? snapshot.vms : [])
+  const emptyQuery = q.trim() === ''
+  if (!emptyQuery && terms.length === 0) return { q, results: [] }
+
+  const results = []
+  for (const machine of machines) {
+    const host = flat(machine?.vm ?? machine?.host, 255)
+    const laneValue = foldSearch(machine?.lane)
+    const lane = LANES.has(laneValue) ? laneValue : ''
+    const keywords = normKeywords(machine?.keywords)
+    const fields = {
+      summary: foldSearch(machine?.summary), needs: foldSearch(machine?.needs),
+      task: foldSearch(machine?.task), lastInstruction: foldSearch(machine?.lastInstruction),
+      state: foldSearch(machine?.state),
+    }
+    if (emptyQuery) {
+      results.push({ host, score: 0, lane, summary: flat(machine?.summary, 220),
+        needs: flat(machine?.needs, 220), state: flat(machine?.state, 40) || 'unknown', matched: [] })
+      continue
+    }
+
+    const aliases = hostAliases(host)
+    const matched = new Set()
+    let score = 0, allTerms = true
+    for (const term of terms) {
+      let best = 0
+      const mark = (field, weight, hit) => {
+        if (!hit) return
+        matched.add(field)
+        best = Math.max(best, weight)
+      }
+      const exactKeyword = keywords.some(keyword => keyword === term || keyword === normalized)
+      mark('keywords', SEARCH_SCORE.exactKeyword, exactKeyword)
+      mark('host', SEARCH_SCORE.host, aliases.some(alias => textMatches(alias, term)))
+      mark('lane', SEARCH_SCORE.lane, textMatches(lane, term))
+      mark('keywords', SEARCH_SCORE.partialKeyword,
+        keywords.some(keyword => textMatches(keyword, term)))
+      mark('summary', SEARCH_SCORE.summary, textMatches(fields.summary, term))
+      mark('needs', SEARCH_SCORE.needs, textMatches(fields.needs, term))
+      mark('state', SEARCH_SCORE.state, textMatches(fields.state, term))
+      mark('task', SEARCH_SCORE.task, textMatches(fields.task, term))
+      mark('lastInstruction', SEARCH_SCORE.lastInstruction,
+        textMatches(fields.lastInstruction, term))
+      if (!best) { allTerms = false; break }
+      score += best
+    }
+    if (!allTerms) continue
+    results.push({ host, score, lane, summary: flat(machine?.summary, 220),
+      needs: flat(machine?.needs, 220), state: flat(machine?.state, 40) || 'unknown',
+      matched: SEARCH_FIELDS.filter(field => matched.has(field)) })
+  }
+  results.sort((a, b) => b.score - a.score || a.host.localeCompare(b.host))
+  return { q, results }
 }
 
 // ---------------------------------------------------------------- session tail
@@ -910,7 +1028,15 @@ const server = createServer(async (req, res) => {
     // do not let it become a 500 - and never let it out of this try at all.
     let url
     try { url = new URL(req.url, 'http://x') } catch { return json(res, 400, { error: 'bad request target' }) }
-    const authed = cookieOk(req.headers.cookie || '')
+    if (url.pathname === '/api/search') {
+      res.setHeader('Access-Control-Allow-Origin', '*')
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization')
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
+      if (req.method === 'OPTIONS') { res.writeHead(204); return res.end() }
+    }
+    const searchBearer = searchBearerAuthorized(
+      req.method, url.pathname, req.headers.authorization, PW)
+    const authed = cookieOk(req.headers.cookie || '') || searchBearer
     if (url.pathname === '/login') {
       if (req.method === 'POST') {
         const body = await readBody(req)
@@ -950,6 +1076,9 @@ const server = createServer(async (req, res) => {
       })
     }
     if (url.pathname === '/api/fleet') return json(res, 200, await fleet(url.searchParams.get('force') === '1'))
+    if (url.pathname === '/api/search' && req.method === 'GET') {
+      return json(res, 200, searchSnapshot(cache.data, url.searchParams.get('q') || ''))
+    }
     if (url.pathname === '/api/jobs') return json(res, 200, { jobs: [...jobs.values()].slice(-25).reverse().map(jobView) })
     if (url.pathname.startsWith('/api/session/')) {
       const host = safeDecode(url.pathname.slice('/api/session/'.length))
@@ -993,36 +1122,42 @@ const server = createServer(async (req, res) => {
   } catch (e) { json(res, 500, { error: String(e?.message || e) }) }
 })
 
-// At boot a broken config IS fatal - there is nothing to fall back to. Only the
-// refresh path (inventory()) survives it.
-let boot = null
-try { boot = await loadConfig() } catch (e) { die(String(e?.message || e)) }
-CFG = boot.cfg
-SERVICES = parseServices(boot.svc.length ? boot.svc : defaultServices(CFG))
-INVENTORY = boot.inv
-TUNING.stallSec = Number(CFG.AF_DASH_STALL_SEC) || TUNING.stallSec
-TUNING.memWarnPct = Number(CFG.AF_DASH_MEM_PCT) || TUNING.memWarnPct
-// The screen link points at the machine's noVNC listener, so it reads the port
-// that listener actually binds rather than a second setting that had to be kept
-// equal to it by hand.
-LINK_PORTS = { term: linkPort(CFG, 'AF_TERM_PORT', '7681'), screen: linkPort(CFG, 'AF_NOVNC_PORT', '6080') }
-PROBE = buildProbe()
-SESSION_CMD = `printf %s '${b64(buildSessionPy())}' | base64 -d | python3 - 2>/dev/null`
-if (!INVENTORY.hosts.length) console.error('warning: the provider returned no machines - the page will be empty')
+async function main() {
+  // At boot a broken config IS fatal - there is nothing to fall back to. Only
+  // the refresh path (inventory()) survives it.
+  let boot = null
+  try { boot = await loadConfig() } catch (e) { die(String(e?.message || e)) }
+  CFG = boot.cfg
+  SERVICES = parseServices(boot.svc.length ? boot.svc : defaultServices(CFG))
+  INVENTORY = boot.inv
+  TUNING.stallSec = Number(CFG.AF_DASH_STALL_SEC) || TUNING.stallSec
+  TUNING.memWarnPct = Number(CFG.AF_DASH_MEM_PCT) || TUNING.memWarnPct
+  // The screen link points at the machine's noVNC listener, so it reads the
+  // port that listener actually binds rather than a second setting.
+  LINK_PORTS = { term: linkPort(CFG, 'AF_TERM_PORT', '7681'), screen: linkPort(CFG, 'AF_NOVNC_PORT', '6080') }
+  PROBE = buildProbe()
+  SESSION_CMD = `printf %s '${b64(buildSessionPy())}' | base64 -d | python3 - 2>/dev/null`
+  if (!INVENTORY.hosts.length) console.error('warning: the provider returned no machines - the page will be empty')
 
-await initAuth()
-// Installed only after boot, so a bad config still fails loudly at startup
-// while a live server survives. Nothing supervises this process - `agentfleet
-// dash` is a foreground `exec node`, with no systemd Restart= and no launchd
-// KeepAlive - so a throw from a path nobody wrapped is a fleet with no control
-// plane until someone walks back to the laptop. Log it and keep serving.
-process.on('uncaughtException', e => console.error(`agentfleet dashboard: uncaught ${e?.stack || e}`))
-process.on('unhandledRejection', e => console.error(`agentfleet dashboard: unhandled rejection ${e?.stack || e}`))
+  await initAuth()
+  // A CLI agent may make search its first request. Seed the existing fleet
+  // cache before listen so that request never triggers SSH and never sees a
+  // false empty snapshot merely because no browser polled /api/fleet yet.
+  try { await fleet() } catch (e) {
+    console.error(`agentfleet dashboard: initial fleet snapshot failed: ${e?.message || e}`)
+  }
+  // Installed only after boot, so a bad config still fails loudly at startup
+  // while a live server survives. Nothing supervises this process, so log an
+  // unexpected throw and keep serving.
+  process.on('uncaughtException', e => console.error(`agentfleet dashboard: uncaught ${e?.stack || e}`))
+  process.on('unhandledRejection', e => console.error(`agentfleet dashboard: unhandled rejection ${e?.stack || e}`))
 
-const port = Number(process.env.AF_DASH_PORT || CFG.AF_DASH_PORT || 8788)
-const host = await bindAddress()
-// Explicit, because the uncaughtException handler above would otherwise turn a
-// failed bind into a logged line and a process that exits 0 having served
-// nothing. A port already in use is fatal and must say so.
-server.on('error', e => die(`cannot listen on ${host}:${port} - ${e?.message || e}`))
-server.listen(port, host, () => console.log(`agentfleet dashboard on http://${host}:${port}`))
+  const port = Number(process.env.AF_DASH_PORT || CFG.AF_DASH_PORT || 8788)
+  const host = await bindAddress()
+  // Explicit, because the uncaughtException handler above would otherwise turn
+  // a failed bind into a logged line and a process that exits 0.
+  server.on('error', e => die(`cannot listen on ${host}:${port} - ${e?.message || e}`))
+  server.listen(port, host, () => console.log(`agentfleet dashboard on http://${host}:${port}`))
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main()

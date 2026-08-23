@@ -64,6 +64,37 @@ h1 span{color:var(--dim);font-weight:300}
 #flash{display:none;margin-top:.7rem;color:var(--warn);font-size:var(--t2)}
 #flash[data-on]{display:block}
 
+/* find: one field, filters the table as you type. It searches everything the
+   machines index about themselves - name and its aliases (sp2 = sp-w2), lane,
+   mission summary, keywords, the raw prompt - so the operator types whatever
+   word is in their head ("treater", "deck", "w7") and the fleet collapses to
+   the machines that carry it. "/" or Cmd-K from anywhere focuses it; the query
+   rides the URL (?q=) so a filtered view is a link you can send. */
+#findwrap{display:flex;align-items:center;gap:.55rem;flex:1 1 12rem;max-width:22rem}
+#find{flex:1;min-width:0;font:inherit;font-size:var(--t2);padding:.42rem .6rem;
+  background:#101725;border:1px solid var(--rule);color:var(--text);border-radius:0}
+#find::placeholder{color:var(--dim)}
+#find:focus{outline:none;border-color:var(--sky-dim)}
+#hits{color:var(--dim);font-size:var(--t3);white-space:nowrap}
+#hits.none{color:var(--warn)}
+/* the match itself is shown, not just the row: sky at low alpha, no new hue */
+mark.q{background:rgba(147,182,242,.2);color:inherit;border-radius:1px;padding:0 .04em}
+/* a filtered-out row is gone, not dimmed - the point of the query is fewer rows.
+   Explicit in both layouts: the phone grid's display:grid would override the
+   [hidden] attribute's UA default. */
+tbody tr[hidden]{display:none}
+
+/* lane: the machine's business lane, one dim uppercase word before the summary.
+   Deliberately monochrome - sky stays the only accent on this page, and the
+   word itself is the information. */
+.lane{color:var(--dim);font-size:var(--t3);letter-spacing:.09em;text-transform:uppercase;
+  margin-right:.45rem}
+/* the searchable vocabulary, made visible in the drawer: click one to filter
+   the fleet by it. Buttons, not text - they act. */
+.kws{display:flex;flex-wrap:wrap;gap:.3rem;margin-top:.5rem}
+.kws button{font-size:var(--t3);color:var(--dim);border:1px solid var(--hair);padding:.14rem .45rem}
+.kws button:hover{color:var(--sky);border-color:var(--sky-dim)}
+
 table{width:100%;border-collapse:collapse;margin-top:.35rem}
 thead th{position:sticky;top:0;background:var(--ink);z-index:2;
   font-size:var(--t3);font-weight:500;letter-spacing:.1em;text-transform:uppercase;
@@ -276,6 +307,10 @@ body.dw #log{right:var(--dw-w)}
 @media (max-width:820px){
   :root{--dw-w:100vw}
   #page{padding-bottom:8rem}
+  /* the field gets its own full row and a thumb-sized target; 16px input font
+     is the iOS no-zoom floor, same as the drawer composer */
+  #findwrap{flex-basis:100%;max-width:none;order:9}
+  #find{min-height:44px;font-size:16px}
   thead{display:none}
   table,tbody{display:block;width:100%}
   /* Four lines per machine: name + state, the summary, one facts line, the
@@ -336,6 +371,10 @@ body.dw #log{right:var(--dw-w)}
 <div id="page">
 <header>
   <h1>agentfleet <span id="count"></span></h1>
+  <div id="findwrap">
+    <input id="find" type="search" placeholder="find a machine, deal, file&hellip;  /" aria-label="Filter machines by any keyword" autocomplete="off" spellcheck="false">
+    <span id="hits"></span>
+  </div>
   <div class="vitals" id="vitals"></div>
 </header>
 <p id="flash"></p>
@@ -494,6 +533,75 @@ const ago = s => !s || s < 0 ? '' : s < 90 ? `${Math.round(s)}s ago` : s < 5400 
 const agoAt = iso => { const t = Date.parse(iso); return isNaN(t) ? '' : ago((Date.now() - t) / 1000) }
 const clock = d => d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})
 
+// ---------------------------------------------------------------- find
+// Client-side, over the data already on screen: fifteen machines is nothing to
+// scan in memory, a round trip would only add latency to every keystroke, and
+// the filter keeps working when the server build predates /api/search. External
+// callers get the server endpoint; this field never depends on it.
+const fold = s => String(s ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
+// Every way an operator abbreviates a machine name: sp-w2 answers to sp-w2,
+// spw2, sp2, w2 and plain 2. Generic - any <alpha>-<alpha><digits> name folds
+// the same way, nothing fleet-specific here.
+function aliasesOf(host) {
+  const h = fold(host), out = [h, h.replace(/-/g, '')]
+  const m = /^([a-z]+)-([a-z]+)(\d+)$/.exec(h)
+  if (m) out.push(m[1] + m[3], m[2] + m[3], m[3])
+  return out
+}
+function haystackOf(v, st) {
+  return [
+    aliasesOf(v.host).join(' '),
+    fold(v.lane), (Array.isArray(v.keywords) ? v.keywords : []).map(fold).join(' '),
+    fold(scrub(v.summary)), fold(needsOf(v)), fold(scrub(v.task)),
+    fold(LABEL[st] || st),
+  ].join('\n')
+}
+// every space-separated term must hit somewhere: "deal w2" means a deal ON w2
+const termsOf = q => fold(q).split(/\s+/).filter(Boolean)
+const rowMatches = (hay, terms) => terms.every(t => hay.includes(t))
+// highlight AFTER escaping, term by term, case-blind, regex chars neutered
+const reEsc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+function hl(escaped, terms) {
+  let out = escaped
+  for (const t of terms) out = out.replace(new RegExp(reEsc(esc(t)), 'gi'), m => `<mark class="q">${m}</mark>`)
+  return out
+}
+let query = ''
+let curTerms = []
+const FIND = $('#find')
+function setQuery(q, fromUrl) {
+  query = String(q || '').trim()
+  if (FIND.value !== q) FIND.value = query
+  // the query is part of the view, so it belongs in the URL - a filtered fleet
+  // is then a link, a bookmark, and a phone home-screen shortcut
+  if (!fromUrl) {
+    const u = new URL(location)
+    if (query) u.searchParams.set('q', query); else u.searchParams.delete('q')
+    history.replaceState(null, '', u)
+  }
+  if (latest) paint(latest)
+}
+FIND.addEventListener('input', () => setQuery(FIND.value))
+FIND.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.stopPropagation(); if (FIND.value) setQuery(''); else FIND.blur() }
+  if (e.key === 'Enter') {
+    const tr = ROWS.querySelector('tr[data-vm]:not([hidden])')
+    if (tr) openDrawer(tr.dataset.vm, tr)
+  }
+  if (e.key === 'ArrowDown') {
+    const tr = ROWS.querySelector('tr[data-vm]:not([hidden])')
+    if (tr) { e.preventDefault(); tr.focus() }
+  }
+})
+// "/" and Cmd/Ctrl-K from anywhere on the page - unless the keystroke belongs
+// to a field the operator is already typing into
+document.addEventListener('keydown', e => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')
+  if ((e.key === '/' && !typing) || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) {
+    e.preventDefault(); FIND.focus(); FIND.select()
+  }
+})
+
 // ---------------------------------------------------------------- state model
 const LABEL = { working:'working', waiting_for_human:'waiting on you', blocked:'blocked',
                 done:'done', idle:'idle', error:'error', off:'stopped', unknown:'unknown' }
@@ -637,6 +745,9 @@ function cellsFor(v, st) {
     const asked = humanTask(v.task)
     const task = cut(asked, 120)
     const needs = line(needsOf(v), 120)
+    // an active query lights its matches inside the text it matched
+    const H = s => curTerms.length ? hl(esc(s), curTerms) : esc(s)
+    const lane = scrub(v.lane)
     // How old the MACHINE's answer is, which is not what the header stamp says.
     // The stamp is when the dashboard last probed; this is when the machine last
     // thought. A collector whose timer is dead keeps serving its final answer
@@ -649,10 +760,10 @@ function cellsFor(v, st) {
       ? `<span class="agewarn" title="This machine's collector last wrote ${age}s ago. Its timer may be dead: systemctl --user status agentfleet-status.timer">collector ${esc(ago(age))}</span>`
       : ''
     out.act =
-      (sum ? `<span class="sum" title="${esc(scrub(v.summary))}">${esc(sum)}</span>`
-           : `<span class="sum none">no summary yet</span>`) + stale +
-      (needs ? `<span class="needs" title="${esc(needs)}">${esc(needs)}</span>` : '') +
-      (task ? `<span class="task" title="${esc(asked)}">${esc(task)}</span>` : '')
+      (sum ? `<span class="sum" title="${esc(scrub(v.summary))}">${lane ? `<span class="lane">${H(lane)}</span>` : ''}${H(sum)}</span>`
+           : `<span class="sum none">${lane ? `<span class="lane">${H(lane)}</span>` : ''}no summary yet</span>`) + stale +
+      (needs ? `<span class="needs" title="${esc(needs)}">${H(needs)}</span>` : '') +
+      (task ? `<span class="task" title="${esc(asked)}">${H(task)}</span>` : '')
 
     if (v.memPct == null || v.freeGb == null) out.mem = '<span class="quiet">-</span>'
     else {
@@ -732,6 +843,14 @@ function paint(d) {
     a.v.host.localeCompare(b.v.host, undefined, { numeric: true }))
   const attN = order.filter(o => o.att).length
 
+  // the query decides which of those rows exist right now; order never changes
+  curTerms = termsOf(query)
+  const shown = new Set()
+  for (const o of order) if (!curTerms.length || rowMatches(haystackOf(o.v, o.st), curTerms)) shown.add(o.v.host)
+  const hitsEl = $('#hits')
+  hitsEl.textContent = curTerms.length ? `${shown.size}/${order.length}` : ''
+  hitsEl.classList.toggle('none', curTerms.length > 0 && !shown.size)
+
   const starved = up.filter(v => v.memPct >= TUNE.memBadPct)
   const working = decorated.filter(o => o.st === 'working').length
   const freeG = up.reduce((n, v) => n + (v.freeGb || 0), 0)
@@ -779,6 +898,7 @@ function paint(d) {
     // focus, close an open tooltip and clear a text selection mid-read.
     for (const c of CELLS) if (ent.html[c] !== next[c]) { ent.els[c].innerHTML = next[c]; ent.html[c] = next[c] }
     ent.state = st
+    ent.tr.hidden = curTerms.length > 0 && !shown.has(v.host)
     ent.tr.classList.toggle('att', att)
     ent.tr.classList.toggle('down', !v.reachable)
     ent.tr.classList.toggle('sel', dw.host === v.host)
@@ -908,11 +1028,17 @@ function paintDrawer() {
 
   const sum = scrub(rec.summary), needs = needsOf(rec), task = humanTask(rec.task)
   const work = rec.reachable ? workLine(workOf(rec), true) : ''
+  const lane = scrub(rec.lane)
+  // the machine's own search vocabulary, as controls: click a word, the fleet
+  // filters by it. This is also how the operator learns what the field can find.
+  const kws = (Array.isArray(rec.keywords) ? rec.keywords : []).map(k => scrub(k)).filter(Boolean)
   $('#dw-lead').innerHTML =
-    (sum ? `<span class="sum">${esc(cut(sum, 420))}</span>` : `<span class="sum none">no summary yet</span>`) +
+    (sum ? `<span class="sum">${lane ? `<span class="lane">${esc(lane)}</span>` : ''}${esc(cut(sum, 420))}</span>`
+         : `<span class="sum none">no summary yet</span>`) +
     (needs ? `<span class="needs">${esc(cut(needs, 300))}</span>` : '') +
     (work ? `<span class="work">${esc(cut(work, 260))}</span>` : '') +
-    (task ? `<span class="task">${esc(cut(task, 300))}</span>` : '')
+    (task ? `<span class="task">${esc(cut(task, 300))}</span>` : '') +
+    (kws.length ? `<div class="kws">${kws.slice(0, 15).map(k => `<button data-q="${esc(k)}" title="Filter the fleet by '${esc(k)}'">${esc(k)}</button>`).join('')}</div>` : '')
   $('#dw-ctl').innerHTML = ctlFor(rec, st)
   $('#dw-input').disabled = !rec.reachable
   ;[...$('#dw-say').querySelectorAll('button')].forEach(b => b.disabled = !rec.reachable)
@@ -1016,6 +1142,8 @@ $('#dw-log').addEventListener('click', e => {
   tx.classList.toggle('open')
 })
 document.addEventListener('click', e => {
+  const kw = e.target.closest('button[data-q]')
+  if (kw) { setQuery(kw.dataset.q); closeDrawer(); return }
   const b = e.target.closest('button[data-x]'); if (!b) return
   const x = b.dataset.x
   if (x === 'close') return closeDrawer()
@@ -1067,6 +1195,9 @@ function arm() {
     setInterval(() => { if (!document.hidden && dw.host) loadSession(false) }, TUNE.sessionPollMs),
   ]
 }
+// a shared or bookmarked ?q= arrives filtered, before the first paint
+const q0 = new URL(location).searchParams.get('q')
+if (q0) setQuery(q0, true)
 refresh(); pollJobs(); arm(); loadMeta()
 setTimeout(() => { const b = $('#boot'); if (b) b.textContent = 'Still probing. One wedged machine can hold this up until its ssh timeout expires.' }, TUNE.bootHintMs)
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(true); if (dw.host) loadSession(false) } })

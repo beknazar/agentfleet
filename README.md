@@ -117,6 +117,18 @@ day, and writes a small JSON file that `ls` and the dashboard read, on its own
 five-minute timer. It is an estimate from a static price table, marked as one in
 its output, and you can point `AF_COST_PRICES` at your own rates.
 
+### Fleet search API
+
+The dashboard exposes authenticated `GET /api/search?q=<query>` for fast searches
+of its current in-memory fleet snapshot. It returns ranked machine summaries and
+allows cross-origin reads. Each machine status now includes a generic `lane` and
+up to 15 lowercase `keywords` for names, artifacts, features, systems, and tools.
+
+```sh
+curl -H "Authorization: Bearer $(cat ~/.local/state/agentfleet/dashboard.pw)" \
+  "http://$(tailscale ip -4):8788/api/search?q=acme"
+```
+
 ## Requirements
 
 **On your laptop:** bash (3.2 is fine, so the macOS default works), `ssh`, `scp`,

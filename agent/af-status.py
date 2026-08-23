@@ -8,8 +8,9 @@ assistant line was not enough - the column filled with debris like
 same transcript, throws the machinery away (base64, tool_result blobs, system
 reminders, skill loads), and optionally asks a small model for one sentence:
 
-    {"summary": "refactoring the auth middleware in api/session.ts",
-     "state": "waiting_for_human", "needs": "asked whether to run the migration"}
+    {"summary": "Acme fundraise closes investor memo (memo.md)",
+     "needs": "approve the target list", "lane": "fundraise",
+     "keywords": ["acme", "dana lee", "investor memo", "memo.md", "fundraise"]}
 
 Three rules make it safe to poll:
 
@@ -114,7 +115,7 @@ SUMMARY_KEY_FILE = cfg("AF_SUMMARY_KEY_FILE", "")
 
 TAIL_BYTES = 2 << 20                # only the last 2MB of a transcript is read
 MAX_TURNS = 15                      # meaningful turns fed to the model
-MAX_DIGEST = 3500                   # chars - caps input cost around 900 tokens
+MAX_DIGEST = 4500                   # chars - caps input cost around 1150 tokens
 # tmux sessions read per tick, and rows captured from each. Four covers the
 # interactive session plus three detached jobs; pick_sessions() puts the
 # interactive one first so it is never the screen that gets cut. Sixty rows is
@@ -1017,6 +1018,8 @@ DEFAULTS = {
     "summary": "",
     "state": "idle",
     "needs": "",
+    "lane": "",
+    "keywords": [],
     "task": "",
     # snake_case against the camelCase of its neighbours on purpose: this is the
     # name the fleet snapshot and the voice tools already agreed on, and one
@@ -1294,23 +1297,27 @@ SYSTEM = (
     "Reply with strict JSON only - no prose, no markdown, no code fence."
 )
 
-INSTRUCTION = """Write a glanceable status line for this session.
+INSTRUCTION = """Write a glanceable business status for this session.
 
 Rules for "summary":
-- 14 words maximum, present tense, plain ASCII, no emoji, no trailing period.
-- Name the concrete subject: the file, service, feature or command. Say
-  "rewriting the retry loop in queue/worker.ts", never "processing code".
-- Summarize ONLY the LATEST EXCHANGE: the newest human request and what the
-  agent did about it. Earlier milestones are background, never the summary -
-  a session that merged an engine an hour ago and is now debugging a call
-  must read as debugging the call.
-- Describe what the session is doing now, or last did if it has stopped.
+- Use this format: "<mission + latest move> (<artifact>)".
+- 12 words maximum, present tense, plain ASCII, no emoji, no trailing period.
+- MISSION RULE: name the session MISSION - the deal, customer, launch, investor, or system the whole session exists to advance - then the latest concrete action on it. An artifact filename is never the subject; it belongs in parens at most. A side quest never displaces the mission. If the mission is a portfolio (a contract slate, a launch calendar), name the portfolio, then the current item.
+- Use earlier human turns to identify the mission and the latest exchange to
+  identify the latest concrete action.
 - Never mention the transcript, the model, or that you are summarizing.
 
 Rules for "needs": if state is waiting_for_human, one short clause (10 words max)
 saying what the human must decide or unblock. Otherwise the empty string.
 
-Return exactly: {"summary": "...", "needs": "..."}"""
+Rules for "lane": return exactly one of deal, fundraise, gtm, infra, legal,
+hiring, ops, research, or the empty string when unsure. Use generic vocabulary.
+
+Rules for "keywords": return 5-15 lowercase single words or short bigrams that
+cover every likely search: company and person names, deal names, artifact
+filenames, feature or system names, tools, and the lane word.
+
+Return exactly: {"summary": "...", "needs": "...", "lane": "...", "keywords": ["...", "..."]}"""
 
 PROVIDER_DEFAULTS = {
     "anthropic": {"url": "https://api.anthropic.com/v1/messages",
@@ -1335,22 +1342,21 @@ def read_key(provider):
 def build_digest(f, state, activity=""):
     parts = []
     if f["title"]:
-        parts.append("Session title: " + f["title"])
-    parts.append("Detected state: " + state)
+        parts.append("Session title: " + f["title"][:240])
+    parts.append("Detected state: " + state[:40])
     if activity:
         # Without this the model reads a finished-looking turn and writes
         # "finished the refactor" while a shell and a task are still in flight,
         # so the prose contradicts the state on the same row.
-        parts.append("Still in flight right now: " + activity)
+        parts.append("Still in flight right now: " + activity[:120])
     if f["queued"]:
-        parts.append("Queued by the human: " + f["queued"])
-    # Recency-first: the last few turns arrive in full, everything older is a
-    # thin background strip. With 15 evenly-weighted turns the model summarized
-    # the ARC of the session ("engine merged and dark-deployed") while the tip
-    # was a callbench run it never mentioned (sp-w10, 2026-08-22 - Bek: "latest
-    # messages should be emphasized").
+        parts.append("Queued by the human: " + f["queued"][:120])
+    # Recency-first: the last few turns arrive in full. Earlier human requests
+    # form a thin mission strip, because artifacts and side quests in agent/tool
+    # turns displaced the session's business purpose (operator feedback,
+    # 2026-08-23).
     turns = []
-    for who, body in f["turns"][-MAX_TURNS:]:
+    for who, body in f["turns"]:
         # Same cleaned view Fix 1 records into `task`, applied again here so the
         # summarizer input can never be a pasted call transcript even if a future
         # code path lets one into f["turns"]. Fix 1 already gates this at the
@@ -1361,26 +1367,31 @@ def build_digest(f, state, activity=""):
         turns.append((who, body))
     RECENT = 4
     older, recent = turns[:-RECENT], turns[-RECENT:]
-    if older:
-        parts.append("--- earlier in the session (background only, do NOT summarize this) ---")
-        for who, body in older:
-            tag = {"human": "HUMAN", "agent": "AGENT", "tool": "TOOL "}.get(who, "OTHER")
-            parts.append("%s: %s" % (tag, body[:150]))
+    background_limit = min(8, max(0, MAX_TURNS - len(recent)))
+    background = [body for who, body in older if who == "human"][:background_limit]
+    if background:
+        parts.append("--- MISSION BACKGROUND: earlier HUMAN turns, not the latest action ---")
+        for body in background:
+            parts.append("BACKGROUND HUMAN: " + body[:120])
     parts.append("--- LATEST EXCHANGE (this is what the summary must describe) ---")
     for who, body in recent:
         tag = {"human": "HUMAN", "agent": "AGENT", "tool": "TOOL "}.get(who, "OTHER")
-        parts.append("%s: %s" % (tag, body[:600]))
+        parts.append("%s: %s" % (tag, body[:400]))
     if f["last_error"]:
-        parts.append("LAST TOOL ERROR: " + f["last_error"])
-    digest = "\n".join(parts)
-    if len(digest) > MAX_DIGEST:          # keep the tail - it is the current work
-        digest = "...\n" + digest[-MAX_DIGEST:]
-    # Repeat the newest agent message outside the truncation window. Without
-    # this the model latches onto whatever filled the middle of the transcript
-    # and describes work that finished an hour ago.
+        parts.append("LAST TOOL ERROR: " + f["last_error"][:200])
+    # Repeat the newest agent message after the exchange. Without this the model
+    # latches onto whatever filled the middle of the transcript and describes
+    # work that finished an hour ago.
     if f["last_text"]:
-        digest += "\n--- most recent agent message (weight this heaviest) ---\n"
-        digest += f["last_text"][-700:]
+        parts.append("--- most recent agent message (weight this heaviest) ---")
+        parts.append(f["last_text"][-650:])
+    digest = "\n".join(parts)
+    if len(digest) > MAX_DIGEST:
+        # Preserve both the mission strip at the front and the current action
+        # at the tail. Keeping only the tail would recreate the side-quest bug.
+        head = 1600
+        tail = MAX_DIGEST - head - 5
+        digest = digest[:head].rstrip() + "\n...\n" + digest[-tail:].lstrip()
     return digest
 
 
@@ -1430,9 +1441,72 @@ def parse_model_json(raw):
 def clamp_summary(s):
     s = fold_ascii(str(s or "")).strip().strip('"').rstrip(".")
     words = s.split()
-    if len(words) > 14:
-        s = " ".join(words[:14])
+    if len(words) > 12:
+        s = " ".join(words[:12])
     return s[:110]
+
+
+LANES = {"deal", "fundraise", "gtm", "infra", "legal", "hiring",
+         "ops", "research", ""}
+
+
+def clamp_lane(value):
+    lane = str(value or "").strip().lower()
+    return lane if lane in LANES else ""
+
+
+def _search_ascii(value):
+    text = str(value or "")
+    for bad, good in FOLD.items():
+        text = text.replace(bad, good)
+    return (unicodedata.normalize("NFKD", text).encode("ascii", "ignore")
+            .decode("ascii"))
+
+
+def clamp_keywords(values):
+    if not isinstance(values, (list, tuple)):
+        return []
+    out = []
+    seen = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        keyword = " ".join(_search_ascii(value).lower().split())[:32].strip()
+        if not keyword or keyword in seen:
+            continue
+        seen.add(keyword)
+        out.append(keyword)
+        if len(out) == 15:
+            break
+    return out
+
+
+FALLBACK_KEYWORD = re.compile(r"[a-z0-9]+(?:[._/-][a-z0-9]+)*")
+
+
+def fallback_keywords(f):
+    text = _search_ascii("%s %s" % (f.get("title", ""), f.get("task", ""))).lower()
+    return clamp_keywords(FALLBACK_KEYWORD.findall(text))
+
+
+def parse_model_reply(raw):
+    obj = parse_model_json(raw)
+    if not obj or not isinstance(obj.get("summary"), str):
+        return None
+    lane = clamp_lane(obj.get("lane"))
+    # A thin keyword list is a padding problem, not junk: rejecting the whole
+    # reply here would trade a good mission summary for the deterministic
+    # fallback over a count. The caller tops keywords up from the title/task.
+    keywords = clamp_keywords(obj.get("keywords"))
+    if lane and lane not in keywords:
+        keywords = keywords[:14] + [lane]
+    reply = {
+        "summary": clamp_summary(obj.get("summary")),
+        "needs": fold_ascii(str(obj.get("needs") or ""))[:90],
+        "lane": lane,
+        "keywords": keywords,
+    }
+    return reply if reply["summary"] else None
 
 
 def fallback_summary(f, state):
@@ -1476,6 +1550,8 @@ def public(obj):
     for k, v in DEFAULTS.items():
         got = obj.get(k)
         out[k] = copy.deepcopy(v) if got is None else got
+    out["lane"] = clamp_lane(out["lane"])
+    out["keywords"] = clamp_keywords(out["keywords"])
     out["at"] = out["at"] or now_iso()
     return out
 
@@ -1863,11 +1939,14 @@ def run(no_llm=False):
     unchanged = same_session and cache.get("_mtime") == mtime
     cooling = time.time() - cache.get("_llm_at", 0) < MIN_LLM_INTERVAL
 
-    summary, needs, llm_at = "", "", cache.get("_llm_at", 0)
+    summary, needs, lane, keywords = "", "", "", []
+    llm_at = cache.get("_llm_at", 0)
     provider = SUMMARY_PROVIDER if SUMMARY_PROVIDER in PROVIDER_DEFAULTS else ""
     if same_session and (unchanged or cooling) and cache.get("summary"):
         # Nothing new to say, or the model was called less than an interval ago.
         summary, needs = cache["summary"], cache.get("needs", "")
+        lane = clamp_lane(cache.get("lane", ""))
+        keywords = clamp_keywords(cache.get("keywords", []))
     elif not no_llm and provider and f["turns"]:
         # An empty transcript (fresh machine, or right after a context clear)
         # gives the model nothing to work from and it invents a summary out of
@@ -1875,18 +1954,27 @@ def run(no_llm=False):
         key = read_key(provider)
         if key:
             try:
-                obj = parse_model_json(
+                reply = parse_model_reply(
                     call_model(build_digest(f, state, activity), provider, key))
-                if obj and obj.get("summary"):
-                    summary = clamp_summary(obj.get("summary"))
-                    needs = fold_ascii(str(obj.get("needs") or ""))[:90]
+                if reply:
+                    summary = reply["summary"]
+                    needs = reply["needs"]
+                    lane = reply["lane"]
+                    # top a thin model list up with cheap title/task words so
+                    # the search index never runs on fumes
+                    keywords = reply["keywords"]
+                    if len(keywords) < 5:
+                        keywords = clamp_keywords(keywords + fallback_keywords(f))
                     llm_at = time.time()
             except (urllib.error.URLError, urllib.error.HTTPError, OSError,
-                    ValueError, TimeoutError) as exc:
+                    AttributeError, IndexError, KeyError, TypeError, ValueError,
+                    TimeoutError) as exc:
                 sys.stderr.write("af-status: summarizer failed: %s\n" % exc)
 
     if not summary:
         summary = fallback_summary(f, state)
+        lane = ""
+        keywords = fallback_keywords(f)
     # A `needs` carried over from an earlier poll would keep the "needs you"
     # badge lit after the human already unblocked the machine.
     if state == "waiting_for_human":
@@ -1901,6 +1989,8 @@ def run(no_llm=False):
         "summary": summary,
         "state": state,
         "needs": fold_ascii(needs)[:110],
+        "lane": lane,
+        "keywords": keywords,
         "activity": activity,
         "shells": work["shells"],
         "tasks": work["tasks"],
