@@ -36,10 +36,29 @@ fail=0
 say()  { printf '  %s\n' "$*"; }
 bad()  { printf '  FAILED: %s\n' "$*" >&2; fail=1; }
 
-MEM_GB="$(awk '/^MemTotal:/ {printf "%d", int($2/1048576 + 0.5)}' /proc/meminfo)"
+# shellcheck source=agent/os.sh
+. "$(cd "$(dirname "$0")" && pwd)/os.sh"
+af_setup_path
+
+if af_is_darwin; then
+  MEM_GB="$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%d", int($1/1073741824 + 0.5)}')"
+else
+  MEM_GB="$(awk '/^MemTotal:/ {printf "%d", int($2/1048576 + 0.5)}' /proc/meminfo)"
+fi
 if [ -z "$MEM_GB" ] || [ "$MEM_GB" -lt 1 ]; then MEM_GB=1; fi
 printf '== %s: %sGB RAM ==\n' "$(hostname)" "$MEM_GB"
 
+# macOS already has compressed memory and a dynamic swapfile owned by the
+# kernel. Writing /swapfile, installing earlyoom, and dropping in a systemd
+# sshd unit would all fail (and would need sudo on a personal Mac). Keep the
+# agent-cap layer - that one is what stops a laptop-sized CLAUDE_CODE_* setting
+# being synced onto a 16GB mini - and skip the rest out loud so a re-run log
+# still shows four headings.
+if af_is_darwin; then
+  say "swap: macOS compressed memory (no swapfile to create)"
+  say "earlyoom: skipped (jetsam handles pressure)"
+  say "sshd: skipped (launchd owns sshd; no OOMScoreAdjust)"
+else
 # ---------------------------------------------------------------- 1. swap
 
 # Cloud images ship with no swap at all, which is what makes the failure so
@@ -147,6 +166,8 @@ EOF
   fi
 fi
 
+fi # Linux-only: swap, earlyoom, sshd OOM drop-in
+
 # ---------------------------------------------------------------- 4. agent cap
 
 # Roughly one subagent per 3GB, which is what survives in practice once each one
@@ -163,7 +184,10 @@ esac
 tool_cap=$((cap * 3 / 2))
 if [ "$tool_cap" -lt 4 ]; then tool_cap=4; fi
 
-CAP_FILE="/etc/profile.d/$AF_NAME-agent.sh"
+# /etc/profile.d needs sudo and does not exist on macOS. Write the cap where
+# the user can write, and source it from the shells tmux actually spawns.
+CAP_FILE="$HOME/.agentfleet/agent-cap.sh"
+mkdir -p "$HOME/.agentfleet"
 {
   printf '# Managed by agentfleet: fan-out cap for this machine (%sGB RAM).\n' "$MEM_GB"
   printf '# A laptop-sized concurrency setting will freeze a machine this size\n'
@@ -175,13 +199,17 @@ CAP_FILE="/etc/profile.d/$AF_NAME-agent.sh"
       printf 'export CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY=%s\n' "$tool_cap"
       ;;
   esac
-} | sudo tee "$CAP_FILE" >/dev/null
-sudo chmod 644 "$CAP_FILE"
+} >"$CAP_FILE"
+chmod 644 "$CAP_FILE"
+if af_is_linux; then
+  sudo cp "$CAP_FILE" "/etc/profile.d/$AF_NAME-agent.sh"
+  sudo chmod 644 "/etc/profile.d/$AF_NAME-agent.sh"
+fi
 
 # /etc/profile.d only reaches login shells. The shells that actually run agents
 # are the ones tmux spawns, so source it from the per-user rc files too.
 for rc in "$HOME/.zshenv" "$HOME/.bashrc"; do
-  if ! grep -q "$AF_NAME-agent.sh" "$rc" 2>/dev/null; then
+  if ! grep -q 'agentfleet/agent-cap.sh' "$rc" 2>/dev/null; then
     printf '\n[ -f %s ] && . %s\n' "$CAP_FILE" "$CAP_FILE" >>"$rc"
   fi
 done
@@ -189,6 +217,10 @@ say "agent cap: $cap subagents, $tool_cap concurrent tool calls"
 
 # ---------------------------------------------------------------- report
 
-free -m | awk '/^Mem:/ {printf "  memory: %sMB total, %sMB available\n", $2, $7}'
-"$SWAPON" --show=NAME,SIZE --noheadings 2>/dev/null | awk '{printf "  swap:   %s %s\n", $1, $2}'
+if af_is_darwin; then
+  printf '  memory: %sGB (hw.memsize)\n' "$MEM_GB"
+else
+  free -m | awk '/^Mem:/ {printf "  memory: %sMB total, %sMB available\n", $2, $7}'
+  "$SWAPON" --show=NAME,SIZE --noheadings 2>/dev/null | awk '{printf "  swap:   %s %s\n", $1, $2}'
+fi
 exit "$fail"

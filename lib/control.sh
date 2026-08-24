@@ -39,7 +39,20 @@ af_ls_probe_script() {
   cat <<PROBE
 S="\$HOME/$AF_STATUS_REL"
 C="\$HOME/$AF_COST_REL"
-M=\$(free -m 2>/dev/null | awk '/^Mem:/{print \$7"|"\$2}')
+# Keep in sync with dashboard/server.mjs buildProbe mem block.
+if [ -r /proc/meminfo ]; then
+  M=\$(awk '/^MemAvailable:/{a=int(\$2/1024)} /^MemTotal:/{t=int(\$2/1024)} END{print a"|"t}' /proc/meminfo)
+else
+  ps=\$(sysctl -n hw.pagesize 2>/dev/null)
+  a=\$(vm_stat 2>/dev/null | awk -v ps="\$ps" '
+    /Pages free/ {gsub(/[^0-9]/,"",\$3); f=\$3}
+    /Pages speculative/ {gsub(/[^0-9]/,"",\$3); s=\$3}
+    /Pages inactive/ {gsub(/[^0-9]/,"",\$3); i=\$3}
+    /Pages purgeable/ {gsub(/[^0-9]/,"",\$3); p=\$3}
+    END {printf "%d", int((f+s+i+p)*ps/1048576)}')
+  t=\$(( \$(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))
+  M="\${a}|\$t"
+fi
 T=\$(stat -c %Y "\$S" 2>/dev/null || stat -f %m "\$S" 2>/dev/null || echo 0)
 if [ "\${T:-0}" -gt 0 ]; then AGE=\$(( \$(date +%s) - T )); else AGE=-1; fi
 printf '%s|%s\n' "\${M:-|}" "\$AGE"

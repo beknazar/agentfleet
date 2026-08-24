@@ -23,6 +23,9 @@ AF_PROVIDER=ssh
 # block you already have in ~/.ssh/config. `agentfleet sshconfig` detects a name
 # you declared there yourself and leaves that block alone, so pointing AF_HOSTS
 # at an alias you already use keeps working.
+#
+# A Mac on your tailnet is a valid worker: see examples/macos.conf. Set AF_HOME
+# to that Mac's real home (/Users/you); the default /home/$AF_USER is refused.
 AF_HOSTS="w1 w2 w3"
 
 # The login user on the machines, and the ssh key to reach them with.

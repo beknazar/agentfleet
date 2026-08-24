@@ -11,11 +11,12 @@
 # RULE: no strict-confinement snaps. Snaps are AppArmor-confined and cannot read
 # a home directory outside /home, which is exactly what path mirroring (AF_HOME)
 # gives you: the snap installs cleanly and then cannot see a single one of the
-# agent's files. Everything below comes from the distro repo or the vendor's own
-# installer. Anyone rewriting this will reach for `snap install` and break the
-# machine in a way that looks like a permissions bug.
+# agent's files. Everything below comes from the distro repo, Homebrew, or the
+# vendor's own installer. Anyone rewriting this will reach for `snap install`
+# and break the machine in a way that looks like a permissions bug.
 #
-# Assumes Debian/Ubuntu (apt).
+# Debian/Ubuntu (apt) or macOS (Homebrew). macOS is user-level: no passwordless
+# sudo, because this is often a personal Mac, not a throwaway VM.
 set -euo pipefail
 
 AF_NAME="${AF_NAME:-agentfleet}"
@@ -33,38 +34,73 @@ NVM_VERSION="v0.40.1"
 log() { printf '[bootstrap] %s\n' "$*"; }
 die() { printf '[bootstrap] FAILED: %s\n' "$*" >&2; exit 1; }
 
-command -v apt-get >/dev/null 2>&1 || die "no apt-get: agentfleet's machine image is Debian/Ubuntu"
-sudo -n true 2>/dev/null || die "passwordless sudo is required for $(id -un) on this machine"
+# shellcheck source=agent/os.sh
+. "$(cd "$(dirname "$0")" && pwd)/os.sh"
+af_setup_path
 
-export DEBIAN_FRONTEND=noninteractive
+if af_is_darwin; then
+  :
+elif command -v apt-get >/dev/null 2>&1; then
+  sudo -n true 2>/dev/null || die "passwordless sudo is required for $(id -un) on this machine"
+  export DEBIAN_FRONTEND=noninteractive
+else
+  die "unsupported OS ($AF_OS): need Debian/Ubuntu (apt) or macOS (Homebrew)"
+fi
 
 # ---------------------------------------------------------------- packages
 
-# Core, in the order you would miss them: the agent's own session (tmux), the
-# things every agent shells out to (git, ripgrep, jq, python3), what agentfleet
-# itself needs on the far end (rsync, curl, unzip), and the web terminal that
-# makes a machine watchable from a phone (ttyd).
-CORE_PKGS="ca-certificates curl git jq tmux rsync unzip ripgrep python3 python3-venv build-essential ttyd"
-
-# Only pulled in when the browser stack is enabled: an Xvfb display, a VNC
-# server for it, and the noVNC bridge that turns that into a web page.
-BROWSER_PKGS="xvfb x11vnc novnc websockify fonts-liberation"
-
-log "apt: core toolchain"
-sudo apt-get update -qq
-# shellcheck disable=SC2086
-sudo apt-get install -y -qq $CORE_PKGS
-
-if [ "$AF_BROWSER" = 1 ]; then
-  log "apt: browser stack"
+if af_is_darwin; then
+  # git, jq, rsync, python3, curl ship with macOS. Homebrew fills the rest.
+  # No sudo: formulae land in /opt/homebrew (or /usr/local) owned by this user.
+  if ! command -v brew >/dev/null 2>&1; then
+    die "no Homebrew on PATH. Install it once in a terminal on this Mac:
+  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
+then re-run: agentfleet provision"
+  fi
+  # Core, in the order you would miss them. Names are brew formulae, not
+  # binaries (ripgrep, not rg) - brew install wants the formula.
+  CORE_FORMULAE="tmux ripgrep ttyd"
+  log "brew: core toolchain"
+  export HOMEBREW_NO_AUTO_UPDATE=1
+  export HOMEBREW_NO_INSTALL_CLEANUP=1
+  # Idempotent: brew install of an already-installed formula is a no-op.
   # shellcheck disable=SC2086
-  sudo apt-get install -y -qq $BROWSER_PKGS
-fi
+  brew install $CORE_FORMULAE
+  if [ "$AF_BROWSER" = 1 ]; then
+    log "WARN: AF_BROWSER=1 is Linux-only (Xvfb/noVNC). Skipping the browser stack on macOS."
+  fi
+  if [ -n "$AF_PKG_EXTRA" ]; then
+    log "brew: extras ($AF_PKG_EXTRA)"
+    # shellcheck disable=SC2086
+    brew install $AF_PKG_EXTRA
+  fi
+else
+  # Core, in the order you would miss them: the agent's own session (tmux), the
+  # things every agent shells out to (git, ripgrep, jq, python3), what agentfleet
+  # itself needs on the far end (rsync, curl, unzip), and the web terminal that
+  # makes a machine watchable from a phone (ttyd).
+  CORE_PKGS="ca-certificates curl git jq tmux rsync unzip ripgrep python3 python3-venv build-essential ttyd"
 
-if [ -n "$AF_PKG_EXTRA" ]; then
-  log "apt: extras ($AF_PKG_EXTRA)"
+  # Only pulled in when the browser stack is enabled: an Xvfb display, a VNC
+  # server for it, and the noVNC bridge that turns that into a web page.
+  BROWSER_PKGS="xvfb x11vnc novnc websockify fonts-liberation"
+
+  log "apt: core toolchain"
+  sudo apt-get update -qq
   # shellcheck disable=SC2086
-  sudo apt-get install -y -qq $AF_PKG_EXTRA
+  sudo apt-get install -y -qq $CORE_PKGS
+
+  if [ "$AF_BROWSER" = 1 ]; then
+    log "apt: browser stack"
+    # shellcheck disable=SC2086
+    sudo apt-get install -y -qq $BROWSER_PKGS
+  fi
+
+  if [ -n "$AF_PKG_EXTRA" ]; then
+    log "apt: extras ($AF_PKG_EXTRA)"
+    # shellcheck disable=SC2086
+    sudo apt-get install -y -qq $AF_PKG_EXTRA
+  fi
 fi
 
 # ---------------------------------------------------------------- azure cli
@@ -91,7 +127,7 @@ case "$AF_AZURE_CLI" in
   1) az_wanted=1 ;;
   0) ;;
   auto)
-    if [ "$(cat /sys/class/dmi/id/chassis_asset_tag 2>/dev/null || true)" = "$AZURE_ASSET_TAG" ]; then
+    if af_is_linux && [ "$(cat /sys/class/dmi/id/chassis_asset_tag 2>/dev/null || true)" = "$AZURE_ASSET_TAG" ]; then
       az_wanted=1
     fi
     ;;
@@ -158,23 +194,31 @@ fi
 
 # ---------------------------------------------------------------- PATH
 
-# systemd units and `ssh host <cmd>` do not read a login profile, so anything
-# reachable only through ~/.zshrc or nvm's shell function is invisible to half
-# the things that need it. Symlink the handful of binaries that get invoked
-# non-interactively into a directory that is always on PATH.
+# systemd units, launchd, and `ssh host <cmd>` do not read a login profile, so
+# anything reachable only through ~/.zshrc or nvm's shell function is invisible
+# to half the things that need it. Symlink the handful of binaries that get
+# invoked non-interactively into ~/.local/bin, which af_write_user_path puts
+# on PATH. Linux also copies them into /usr/local/bin for units that never
+# source the user rc files.
 log "exposing binaries to non-login shells"
+mkdir -p "$HOME/.local/bin"
 for b in node npm npx corepack claude codex playwright; do
   src=""
   if [ -x "$NODE_BIN/$b" ]; then
     src="$NODE_BIN/$b"
+  elif command -v "$b" >/dev/null 2>&1; then
+    src="$(command -v "$b")"
   elif [ -x "$HOME/.local/bin/$b" ]; then
     src="$HOME/.local/bin/$b"
   fi
-  if [ -n "$src" ]; then sudo ln -sf "$src" "/usr/local/bin/$b"; fi
+  if [ -n "$src" ] && [ "$src" != "$HOME/.local/bin/$b" ]; then
+    ln -sfn "$src" "$HOME/.local/bin/$b"
+    if af_is_linux; then sudo ln -sf "$src" "/usr/local/bin/$b"; fi
+  fi
 done
-
-# Login shells still get the user-local bin dirs, for the human who ssh's in.
-sudo tee "/etc/profile.d/$AF_NAME-path.sh" >/dev/null <<'EOF'
+af_write_user_path
+if af_is_linux; then
+  sudo tee "/etc/profile.d/$AF_NAME-path.sh" >/dev/null <<'EOF'
 # Managed by agentfleet.
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
@@ -182,17 +226,22 @@ case ":$PATH:" in
 esac
 export PATH
 EOF
+fi
 
 # ---------------------------------------------------------------- shims
 
-# Scripts written on a Mac get synced to these machines verbatim, and some of
+# Scripts written on a Mac get synced to Linux machines verbatim, and some of
 # them wrap long jobs in `caffeinate` to keep the laptop awake. There is no
 # Linux equivalent and no need for one, so absorb the flags and run the rest.
 # Costs nothing, and without it a synced wrapper dies on command-not-found.
-# shellcheck disable=SC2016  # the shim's body must reach the machine unexpanded
-printf '#!/bin/sh\nwhile [ "$1" != "${1#-}" ]; do shift; done\nexec "$@"\n' |
-  sudo tee /usr/local/bin/caffeinate >/dev/null
-sudo chmod +x /usr/local/bin/caffeinate
+# Do NOT install this shim on macOS: caffeinate is a real binary there, and
+# replacing it would stop a Mac worker from staying awake.
+if af_is_linux; then
+  # shellcheck disable=SC2016  # the shim's body must reach the machine unexpanded
+  printf '#!/bin/sh\nwhile [ "$1" != "${1#-}" ]; do shift; done\nexec "$@"\n' |
+    sudo tee /usr/local/bin/caffeinate >/dev/null
+  sudo chmod +x /usr/local/bin/caffeinate
+fi
 
 # If you sync a shell rc that lists plugins (oh-my-zsh and friends), install
 # those plugins too via AF_PKG_EXTRA or a provision hook. A missing plugin makes

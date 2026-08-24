@@ -34,14 +34,153 @@ AGENT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UNIT_DIR="$HOME/.config/systemd/user"
 BIN_DIR="$HOME/.local/bin"
 STATE_DIR="$HOME/.agentfleet"
+LAUNCH_DIR="$HOME/Library/LaunchAgents"
 
 fail=0
 say() { printf '  %s\n' "$*"; }
 bad() { printf '  FAILED: %s\n' "$*" >&2; fail=1; }
 
+# shellcheck source=agent/os.sh
+. "$AGENT_DIR/os.sh"
+af_setup_path
+
 # The web terminal starts tmux in the work directory, and tmux exits if that
 # directory does not exist - which reads as a broken unit, not a missing folder.
-mkdir -p "$UNIT_DIR" "$BIN_DIR" "$STATE_DIR" "$AF_WORKDIR"
+mkdir -p "$UNIT_DIR" "$BIN_DIR" "$STATE_DIR" "$AF_WORKDIR" "$HOME/.cache/agentfleet"
+
+# ---------------------------------------------------------------- macOS (launchd)
+
+# LaunchAgents, not LaunchDaemons: no sudo, and this Mac already has a GUI
+# session (the usual state of a mini that is "on"). They die when the user logs
+# out of the console, which is the same contract lingering gives systemd --user.
+# If there is no gui/$UID domain yet, say so and still write the plists so the
+# next login picks them up.
+af_plist_write() {
+  # label outfile start_interval program [args...]
+  # start_interval empty => KeepAlive daemon; a number => StartInterval oneshot.
+  local label="$1" outfile="$2" interval="$3"
+  shift 3
+  local arg log="$HOME/.cache/agentfleet/${label}.log"
+  {
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+    printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    printf '<plist version="1.0"><dict>\n'
+    printf '<key>Label</key><string>%s</string>\n' "$label"
+    printf '<key>WorkingDirectory</key><string>%s</string>\n' "$AF_WORKDIR"
+    printf '<key>EnvironmentVariables</key><dict>\n'
+    printf '<key>HOME</key><string>%s</string>\n' "$HOME"
+    printf '<key>PATH</key><string>%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>\n' "$HOME"
+    printf '</dict>\n'
+    printf '<key>ProgramArguments</key><array>\n'
+    for arg in "$@"; do
+      printf '<string>%s</string>\n' "$arg"
+    done
+    printf '</array>\n'
+    printf '<key>RunAtLoad</key><true/>\n'
+    if [ -n "$interval" ]; then
+      printf '<key>StartInterval</key><integer>%s</integer>\n' "$interval"
+    else
+      printf '<key>KeepAlive</key><true/>\n'
+    fi
+    printf '<key>StandardOutPath</key><string>%s</string>\n' "$log"
+    printf '<key>StandardErrorPath</key><string>%s</string>\n' "$log"
+    printf '</dict></plist>\n'
+  } >"$outfile"
+}
+
+af_launchd_load() {
+  local domain="$1" label="$2" plist="$3"
+  launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap "$domain" "$plist" 2>/dev/null; then
+    # Already bootstrapped under a previous path, or domain is missing.
+    launchctl enable "$domain/$label" >/dev/null 2>&1 || true
+    launchctl kickstart -k "$domain/$label" >/dev/null 2>&1 || return 1
+    return 0
+  fi
+  launchctl enable "$domain/$label" >/dev/null 2>&1 || true
+  launchctl kickstart -k "$domain/$label" >/dev/null 2>&1 || true
+}
+
+if af_is_darwin; then
+  mkdir -p "$LAUNCH_DIR"
+  UID_N="$(id -u)"
+  DOMAIN="gui/$UID_N"
+  if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then
+    DOMAIN="user/$UID_N"
+    say "no GUI login session; LaunchAgents go in $DOMAIN and start at next console login"
+  fi
+
+  collector=""
+  for c in "$AGENT_DIR/af-status.py" "$AGENT_DIR/af-status.sh" "$AGENT_DIR/status.py" "$AGENT_DIR/status.sh"; do
+    if [ -f "$c" ]; then collector="$c"; break; fi
+  done
+  py="$(command -v python3 || true)"
+  [ -n "$py" ] || py="/usr/bin/python3"
+
+  labels=""
+  if [ -z "$collector" ]; then
+    printf '  WARNING: no status collector in %s - the dashboard will show nothing for this machine\n' "$AGENT_DIR" >&2
+  else
+    case "$collector" in
+      *.py) set -- "$py" "$collector" ;;
+      *)    set -- /bin/bash "$collector" ;;
+    esac
+    label="com.$AF_NAME.status"
+    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "$AF_STATUS_INTERVAL" "$@"
+    labels="$labels $label"
+  fi
+
+  if [ -f "$AGENT_DIR/af-cost.py" ]; then
+    label="com.$AF_NAME.cost"
+    # af-cost.py reads AF_COST_PRICES from the process environment, not
+    # agent.env. Source that file the way the systemd unit's EnvironmentFile
+    # does, so an override in the config still reaches a Mac worker.
+    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" 300 /bin/bash -c \
+      "set -a; [ -f \"$HOME/.config/agentfleet/agent.env\" ] && . \"$HOME/.config/agentfleet/agent.env\"; exec \"$py\" \"$AGENT_DIR/af-cost.py\""
+    labels="$labels $label"
+  fi
+
+  if [ "$AF_BROWSER" = 1 ]; then
+    say "browser stack: skipped on macOS (Xvfb/noVNC is Linux-only)"
+  fi
+
+  if ! command -v ttyd >/dev/null 2>&1; then
+    bad "ttyd is not installed - no web terminal on this machine"
+  else
+    TS_IP="$(af_tailnet_ipv4 || true)"
+    if [ -n "$TS_IP" ]; then
+      TTYD_IFACE="$TS_IP"
+      TTYD_NOTE="tailnet only"
+    else
+      TTYD_IFACE="127.0.0.1"
+      TTYD_NOTE="loopback only, no tailnet address here; reach it with ssh -L $AF_TERM_PORT:localhost:$AF_TERM_PORT"
+    fi
+    label="com.$AF_NAME.ttyd"
+    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "" \
+      "$(command -v ttyd)" -W -i "$TTYD_IFACE" -p "$AF_TERM_PORT" \
+      tmux new -A -s "$AF_SESSION" -c "$AF_WORKDIR"
+    labels="$labels $label"
+    say "web terminal: port $AF_TERM_PORT ($TTYD_NOTE)"
+  fi
+
+  pkill -x ttyd 2>/dev/null || true
+  for label in $labels; do
+    if af_launchd_load "$DOMAIN" "$label" "$LAUNCH_DIR/$label.plist"; then
+      say "$label: loaded ($DOMAIN)"
+    else
+      bad "$label: could not bootstrap under $DOMAIN (launchctl print $DOMAIN/$label)"
+    fi
+  done
+  sleep 2
+  for label in $labels; do
+    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+      say "$label: registered"
+    else
+      bad "$label: not registered after load"
+    fi
+  done
+  exit "$fail"
+fi
 
 # ---------------------------------------------------------------- lingering
 

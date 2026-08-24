@@ -26,10 +26,11 @@ setting; where that matters it is called out.
 ### `AF_NAME`
 Default `agentfleet`. Names the fleet, and is used to derive the ssh key path
 (`~/.ssh/$AF_NAME`), the generated ssh config (`~/.ssh/$AF_NAME.conf`), the
-systemd user unit prefix on each machine (`$AF_NAME-status`, `$AF_NAME-cost`,
-`$AF_NAME-ttyd`, `$AF_NAME-browser`, `$AF_NAME-clipboard`), and the profile
+systemd user unit prefix on each Linux machine (`$AF_NAME-status`, `$AF_NAME-cost`,
+`$AF_NAME-ttyd`, `$AF_NAME-browser`, `$AF_NAME-clipboard`; on macOS the same
+jobs are LaunchAgents named `com.$AF_NAME.*`), and the profile
 drop-ins it writes
-(`/etc/profile.d/$AF_NAME-path.sh`, `/etc/profile.d/$AF_NAME-agent.sh`). Change
+(`/etc/profile.d/$AF_NAME-path.sh` on Linux, `~/.agentfleet/path.sh` on both). Change
 it if you run two independent fleets from one laptop, and change it before you
 provision anything: renaming later orphans the units on every machine.
 
@@ -156,7 +157,10 @@ Two constraints come with it. First, only a provider that creates the user can
 apply it: the azure cloud-init sets `homedir:` at first boot. With
 `AF_PROVIDER=ssh` nothing creates the account, so `AF_HOME` must already match
 the real home of `AF_USER` on those machines, or every remote path agentfleet
-computes lands somewhere that does not exist. Second, no strictly confined snaps
+computes lands somewhere that does not exist. Provisioning checks this and
+refuses to continue if they differ - that is the usual first failure on a macOS
+worker, where the default `/home/$AF_USER` is wrong and the real home is
+`/Users/$AF_USER`. Second, no strictly confined snaps
 on a mirrored machine: their AppArmor profiles cannot read a home outside
 `/home`, so the snap installs cleanly and then cannot see one file the agent
 owns. The provisioner uses apt and vendor installers for exactly this reason.
@@ -231,12 +235,13 @@ machine's push forever, and hosted git remotes reject pushes carrying blobs over
 
 These travel to the machines as `~/.config/agentfleet/agent.env` during
 provisioning, and are read by `agent/af-status.py` running behind a systemd
-timer. It writes `~/.cache/agentfleet/status.json`, which is what makes a
-ten-machine page cheap: the dashboard reads files, it never makes the machines
-think.
+timer (LaunchAgent `StartInterval` on macOS). It writes
+`~/.cache/agentfleet/status.json`, which is what makes a ten-machine page cheap:
+the dashboard reads files, it never makes the machines think.
 
 **Only `agentfleet provision` writes that file.** `agentfleet sync` does not
-touch it, and `AF_STATUS_INTERVAL` is additionally baked into the systemd timer,
+touch it, and `AF_STATUS_INTERVAL` is additionally baked into the systemd timer
+(or the LaunchAgent),
 so after changing anything in this section re-run
 `agentfleet provision <host|all>` - which is idempotent and safe on a machine
 that is already built - rather than `sync`.
@@ -360,7 +365,7 @@ link; the terminal still runs, on 7681.
 
 `ttyd` runs writable, so anyone who can reach that port has a shell as `AF_USER`
 with no password. `agent/services.sh` therefore binds it to the `tailscale0`
-interface, or to loopback when the machine has no tailnet - in which case you
+interface (or the tailnet IPv4 on macOS), or to loopback when the machine has no tailnet - in which case you
 reach it with `ssh -L 7681:localhost:7681 w1`.
 
 The dashboard's other per-row link, `screen`, points at `AF_NOVNC_PORT` in the
@@ -487,9 +492,9 @@ noVNC so you can watch it and take the mouse when it gets stuck.
 ### `AF_BROWSER`
 Default `0`. `1` installs the browser packages during provisioning and keeps the
 whole stack running as a systemd user unit, so it survives a stop/start like
-everything else. Off by default: it is a few hundred MB and most fleets never
-open it. With it off, `agentfleet browser <host>` still installs and starts the
-stack on demand.
+everything else. Linux only: macOS provisioning skips it and says so. Off by
+default: it is a few hundred MB and most fleets never open it. With it off,
+`agentfleet browser <host>` still installs and starts the stack on demand.
 
 ### `AF_CDP_PORT`
 Default `9222`. The machine's Chromium DevTools port, on loopback. `af-open` on

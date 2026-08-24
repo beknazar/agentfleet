@@ -375,11 +375,23 @@ function buildProbe() {
     ? `if [ "$(systemctl --user is-active ${s.arg} 2>/dev/null)" = active ]; then svc="\${svc}${s.key}:1,"; else svc="\${svc}${s.key}:0,"; fi`
     : `if curl -s -m 2 -o /dev/null http://127.0.0.1:${s.arg}/ 2>/dev/null; then svc="\${svc}${s.key}:1,"; else svc="\${svc}${s.key}:0,"; fi`)
   return [
-    'export PATH=$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH',
-    "mem=$(free -m 2>/dev/null | awk '/^Mem:/{print $7\"/\"$2}')",
-    "swap=$(free -m 2>/dev/null | awk '/^Swap:/{print $3\"/\"$2}')",
-    'load=$(cut -d" " -f1-2 /proc/loadavg 2>/dev/null)',
-    'up=$(cut -d. -f1 /proc/uptime 2>/dev/null)',
+    'export PATH=$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH',
+    // Keep in sync with lib/control.sh af_ls_probe_script mem block.
+    'if [ -r /proc/meminfo ]; then',
+    '  mem=$(awk \'/^MemAvailable:/{a=int($2/1024)} /^MemTotal:/{t=int($2/1024)} END{print a"/"t}\' /proc/meminfo)',
+    '  swap=$(awk \'/^SwapTotal:/{t=int($2/1024)} /^SwapFree:/{f=int($2/1024)} END{print (t? (t-f) "/" t : "")}\' /proc/meminfo)',
+    '  load=$(cut -d" " -f1-2 /proc/loadavg 2>/dev/null)',
+    '  up=$(cut -d. -f1 /proc/uptime 2>/dev/null)',
+    'else',
+    '  ps=$(sysctl -n hw.pagesize 2>/dev/null)',
+    '  a=$(vm_stat 2>/dev/null | awk -v ps="$ps" \'/Pages free/{gsub(/[^0-9]/,"",$3);f=$3} /Pages speculative/{gsub(/[^0-9]/,"",$3);s=$3} /Pages inactive/{gsub(/[^0-9]/,"",$3);i=$3} /Pages purgeable/{gsub(/[^0-9]/,"",$3);p=$3} END{printf "%d", int((f+s+i+p)*ps/1048576)}\')',
+    '  t=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))',
+    '  mem="${a}/$t"',
+    '  swap=""',
+    '  load=$(sysctl -n vm.loadavg 2>/dev/null | awk \'{print $2,$3}\')',
+    '  boot=$(sysctl -n kern.boottime 2>/dev/null | awk -F\'[ ,}]+\' \'{for(i=1;i<=NF;i++) if($i=="sec"){print $(i+1);exit}}\')',
+    '  up=$(( $(date +%s) - ${boot:-$(date +%s)} ))',
+    'fi',
     // A machine without the work tree still renders; its git columns just read
     // unknown. Hard-failing the whole probe on a missing directory once made a
     // perfectly healthy box look unreachable.
@@ -419,7 +431,7 @@ function buildProbe() {
     //
     // pgrep -c prints "0" AND exits 1 when nothing matches, so an "|| echo 0"
     // fallback would emit the count twice and the field would parse as unknown.
-    `ap=$(pgrep -c -x '${agent}' 2>/dev/null | head -1)`,
+    `ap=$(pgrep -x '${agent}' 2>/dev/null | wc -l | tr -d ' ')`,
     '[ -n "$ap" ] || ap=0',
     `SUMF="$HOME/${STATUS_REL}"`,
     // base64 without -w0 and stat with a BSD fallback: the fleet is usually

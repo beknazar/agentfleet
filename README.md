@@ -67,8 +67,9 @@ Two things worth knowing before the first run. Provisioning installs Tailscale o
 each machine and prefers a tailnet address over the provider's, because an
 address that survives you changing networks is the difference between a fleet and
 a fleet you cannot reach; set `AF_TAILNET=off` if you do not want that. And the
-machines must be Debian or Ubuntu with passwordless sudo for `AF_USER` -
-provisioning installs packages, a swapfile and systemd user units.
+machines must be Debian or Ubuntu with passwordless sudo for `AF_USER`, or
+macOS with Homebrew (no passwordless sudo; LaunchAgents instead of systemd).
+On Linux, provisioning installs packages, a swapfile and systemd user units.
 
 From here:
 
@@ -137,15 +138,21 @@ dashboard has zero npm dependencies and no build step). Optional: `tailscale`,
 the `az` CLI for the azure provider, and `pngpaste` for `agentfleet drop -c` on
 macOS.
 
-**On the machines:** Debian or Ubuntu with `apt`, passwordless sudo for the login
-user, your ssh key in its `authorized_keys`, systemd with a user bus, and `curl`.
-Provisioning installs the rest: tmux, git, jq, rsync, unzip, ripgrep, python3,
-build-essential and ttyd from apt; Node via nvm; and your agent CLI (Claude Code
-or Codex). It also adds a swapfile, earlyoom with a tuned kill preference, an
-OOM-protection drop-in for sshd, and a fan-out cap computed from the machine's
-RAM. That last group is not decoration: a coding agent that fans out hard enough
-will take a machine into swapless thrash where sshd can no longer fork, and there
-is then no way back in.
+**On the machines:** Debian or Ubuntu with `apt`, passwordless sudo, systemd
+with a user bus, and `curl`; **or** macOS with Homebrew already installed (Apple
+Silicon or Intel), Remote Login on, and your ssh key in `authorized_keys`. A
+Mac worker is user-level: no passwordless sudo, no swapfile, no earlyoom. The
+status collector, cost timer and web terminal run as LaunchAgents, so the
+console user needs to be logged in (a Mac mini that is "on" usually is).
+
+Provisioning installs the rest. Linux: tmux, git, jq, rsync, unzip, ripgrep,
+python3, build-essential and ttyd from apt; Node via nvm; your agent CLI
+(Claude Code or Codex); a swapfile, earlyoom, an OOM-protection drop-in for
+sshd, and a fan-out cap computed from RAM. macOS: tmux, ripgrep and ttyd from
+Homebrew, Node via nvm, the same agent CLI, and the same fan-out cap. The Linux
+hardening is not decoration: a coding agent that fans out hard enough will take
+a machine into swapless thrash where sshd can no longer fork, and there is then
+no way back in.
 
 ## Cloud machines
 

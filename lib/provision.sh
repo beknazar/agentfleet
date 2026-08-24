@@ -23,7 +23,10 @@ AF_REMOTE_DIR="$AF_HOME/.agentfleet"
 # leaves cloud-init reporting "running" forever on a box that is already
 # perfectly usable, and waiting on that report has stranded machines that were
 # fine. Probe for the capability, not for someone else's opinion of it.
-AF_READY_PROBE='id -u >/dev/null 2>&1 && sudo -n true 2>/dev/null && { ! command -v fuser >/dev/null 2>&1 || ! sudo -n fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; }'
+# Linux: login works, passwordless sudo, dpkg not locked.
+# macOS: login works. Provisioning is user-level (Homebrew + LaunchAgents), so
+# sudo is not part of ready - requiring it stranded every personal Mac.
+AF_READY_PROBE='id -u >/dev/null 2>&1 && case $(uname -s) in Darwin) true ;; *) sudo -n true 2>/dev/null && { ! command -v fuser >/dev/null 2>&1 || ! sudo -n fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; } ;; esac'
 
 # ---------------------------------------------------------------- up
 
@@ -98,6 +101,7 @@ af_provision_one() {
   af_log "[provision] $host"
 
   af_wait_ready "$host"
+  af_assert_home "$host"
   af_push_agent_scripts "$host"
   af_run_agent_script "$host" bootstrap.sh toolchain
   af_join_tailnet "$host"
@@ -224,6 +228,21 @@ af_wait_ready() {
 # Both legs name their own failure: everything after this point runs the
 # scripts this pushes, so a silent rsync failure here surfaces as a confusing
 # error three steps later - or, under a suspended `set -e`, as nothing at all.
+# AF_HOME is resolved on the laptop and used as the remote path prefix. If it
+# does not match the login user's real home, every remote path we compute
+# (workdir, agent scripts, status cache) lands somewhere that does not exist.
+# That is the usual first failure on a Mac worker, where the default
+# /home/$AF_USER is wrong.
+af_assert_home() {
+  local host="$1" actual
+  actual="$(af_ssh "$host" 'printf %s "$HOME"')" \
+    || af_die "$host: could not read HOME - $host is NOT provisioned"
+  if [ "$actual" != "$AF_HOME" ]; then
+    af_die "$host: AF_HOME is $AF_HOME but $AF_USER's home is $actual.
+  Set AF_HOME=$actual in $AF_CONFIG (with AF_PROVIDER=ssh it must already match)."
+  fi
+}
+
 af_push_agent_scripts() {
   local host="$1"
   af_ssh "$host" "mkdir -p '$AF_REMOTE_DIR/agent'" \
@@ -289,25 +308,37 @@ af_run_agent_script() {
 
 # ---------------------------------------------------------------- tailnet
 
+# Find the tailscale binary on a machine. Linux puts it on PATH; the Mac app
+# does not, for an ssh session.
+AF_REMOTE_TS='if command -v tailscale >/dev/null 2>&1; then command -v tailscale; elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then printf %s /Applications/Tailscale.app/Contents/MacOS/Tailscale; else exit 1; fi'
+
 af_join_tailnet() {
-  local host="$1" keyfile="${AF_TS_AUTHKEY_FILE:-}" remote_key
+  local host="$1" keyfile="${AF_TS_AUTHKEY_FILE:-}" remote_key ts
   if [ "$AF_TAILNET" = off ]; then
     af_log "  tailnet: off (AF_TAILNET=off)"
     return 0
   fi
 
-  if ! af_ssh "$host" 'command -v tailscale >/dev/null 2>&1 || curl -fsSL https://tailscale.com/install.sh | sh' >/dev/null 2>&1; then
-    af_die "tailscale install failed on $host (set AF_TAILNET=off to run on provider addresses only)"
+  ts="$(af_ssh "$host" "$AF_REMOTE_TS" 2>/dev/null || true)"
+  if [ -z "$ts" ]; then
+    if [ "$(af_ssh "$host" 'uname -s')" = Darwin ]; then
+      af_die "no Tailscale on $host - install Tailscale.app, join the tailnet, then re-run provision (the Linux install.sh is not a Mac installer)"
+    fi
+    if ! af_ssh "$host" 'curl -fsSL https://tailscale.com/install.sh | sh' >/dev/null 2>&1; then
+      af_die "tailscale install failed on $host (set AF_TAILNET=off to run on provider addresses only)"
+    fi
+    ts="$(af_ssh "$host" "$AF_REMOTE_TS" 2>/dev/null || true)"
+    [ -n "$ts" ] || af_die "tailscale install failed on $host (set AF_TAILNET=off to run on provider addresses only)"
   fi
 
-  if af_ssh "$host" 'tailscale ip -4 >/dev/null 2>&1'; then
+  if af_ssh "$host" "$ts ip -4 >/dev/null 2>&1"; then
     af_log "  tailnet: already joined"
     return 0
   fi
 
   if [ -z "$keyfile" ] || [ ! -s "$keyfile" ]; then
     af_warn "no reusable auth key (AF_TS_AUTHKEY_FILE) - finish the join by hand:"
-    af_warn "  agentfleet ssh $host -- sudo tailscale up --ssh"
+    af_warn "  agentfleet ssh $host -- sudo $(af_shq "$ts") up --ssh"
     return 0
   fi
 
@@ -316,9 +347,9 @@ af_join_tailnet() {
   remote_key="/tmp/$AF_NAME-tsauth.key"
   af_put_text "$host" "$remote_key" 600 <"$keyfile"
   # shellcheck disable=SC2016
-  af_ssh "$host" "sudo tailscale up --ssh --hostname=$(af_shq "$host") --auth-key=\"\$(cat '$remote_key')\" >/dev/null 2>&1; rm -f '$remote_key'"
+  af_ssh "$host" "sudo $(af_shq "$ts") up --ssh --hostname=$(af_shq "$host") --auth-key=\"\$(cat '$remote_key')\" >/dev/null 2>&1; rm -f '$remote_key'"
 
-  if ! af_ssh "$host" 'tailscale ip -4' >/dev/null 2>&1; then
+  if ! af_ssh "$host" "$(af_shq "$ts") ip -4" >/dev/null 2>&1; then
     af_die "$host did not get a tailnet address (expired or single-use auth key in $keyfile?)"
   fi
   # Its primary address just changed, so everything cached about it is wrong.

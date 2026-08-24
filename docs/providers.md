@@ -119,8 +119,9 @@ agentfleet's fault:
 2. `AF_USER` exists on it, `AF_KEY.pub` is in that user's `authorized_keys`, and
    that user has **passwordless sudo**. The readiness probe checks exactly this,
    plus a free dpkg lock, and nothing else.
-3. It runs Debian or Ubuntu with `apt`. `agent/bootstrap.sh` says so out loud and
-   refuses otherwise.
+3. It runs Debian or Ubuntu with `apt`, or macOS with Homebrew.
+   `agent/bootstrap.sh` says so out loud and refuses otherwise. macOS workers
+   do not need passwordless sudo.
 4. If `AF_HOME` is set, the user's home directory is that exact path. Only a
    provider that creates the account can honour path mirroring; see
    `configuration.md`. The azure provider does it with a cloud-init `homedir:`.
