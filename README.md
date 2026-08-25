@@ -148,8 +148,8 @@ console user needs to be logged in (a Mac mini that is "on" usually is).
 Provisioning installs the rest. Linux: tmux, git, jq, rsync, unzip, ripgrep,
 python3, build-essential and ttyd from apt; Node via nvm; your agent CLI
 (Claude Code or Codex); a swapfile, earlyoom, an OOM-protection drop-in for
-sshd, and a fan-out cap computed from RAM. macOS: tmux, ripgrep and ttyd from
-Homebrew, Node via nvm, the same agent CLI, and the same fan-out cap. The Linux
+sshd, and a fan-out cap computed from RAM. macOS: tmux, ripgrep, ttyd, jq and python3 from Homebrew, Node via nvm, the
+same agent CLI, and the same fan-out cap. The Linux
 hardening is not decoration: a coding agent that fans out hard enough will take
 a machine into swapless thrash where sshd can no longer fork, and there is then
 no way back in.
