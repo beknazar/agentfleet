@@ -389,7 +389,7 @@ function buildProbe() {
     '  mem="${a}/$t"',
     '  swap=""',
     '  load=$(sysctl -n vm.loadavg 2>/dev/null | awk \'{print $2,$3}\')',
-    '  boot=$(sysctl -n kern.boottime 2>/dev/null | awk -F\'[ ,}]+\' \'{for(i=1;i<=NF;i++) if($i=="sec"){print $(i+1);exit}}\')',
+    '  boot=$(sysctl -n kern.boottime 2>/dev/null | awk -F\'[^0-9]+\' \'{print $2; exit}\')',
     '  up=$(( $(date +%s) - ${boot:-$(date +%s)} ))',
     'fi',
     // A machine without the work tree still renders; its git columns just read

@@ -55,25 +55,29 @@ mkdir -p "$UNIT_DIR" "$BIN_DIR" "$STATE_DIR" "$AF_WORKDIR" "$HOME/.cache/agentfl
 # out of the console, which is the same contract lingering gives systemd --user.
 # If there is no gui/$UID domain yet, say so and still write the plists so the
 # next login picks them up.
+af_xml() {
+  printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
 af_plist_write() {
-  # label outfile start_interval program [args...]
+  # label outfile start_interval stdout_path program [args...]
   # start_interval empty => KeepAlive daemon; a number => StartInterval oneshot.
-  local label="$1" outfile="$2" interval="$3"
-  shift 3
-  local arg log="$HOME/.cache/agentfleet/${label}.log"
+  local label="$1" outfile="$2" interval="$3" stdout="$4"
+  shift 4
+  local arg errlog="$HOME/.cache/agentfleet/${label}.log"
   {
     printf '<?xml version="1.0" encoding="UTF-8"?>\n'
     printf '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
     printf '<plist version="1.0"><dict>\n'
-    printf '<key>Label</key><string>%s</string>\n' "$label"
-    printf '<key>WorkingDirectory</key><string>%s</string>\n' "$AF_WORKDIR"
+    printf '<key>Label</key><string>%s</string>\n' "$(af_xml "$label")"
+    printf '<key>WorkingDirectory</key><string>%s</string>\n' "$(af_xml "$AF_WORKDIR")"
     printf '<key>EnvironmentVariables</key><dict>\n'
-    printf '<key>HOME</key><string>%s</string>\n' "$HOME"
-    printf '<key>PATH</key><string>%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>\n' "$HOME"
+    printf '<key>HOME</key><string>%s</string>\n' "$(af_xml "$HOME")"
+    printf '<key>PATH</key><string>%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>\n' "$(af_xml "$HOME")"
     printf '</dict>\n'
     printf '<key>ProgramArguments</key><array>\n'
     for arg in "$@"; do
-      printf '<string>%s</string>\n' "$arg"
+      printf '<string>%s</string>\n' "$(af_xml "$arg")"
     done
     printf '</array>\n'
     printf '<key>RunAtLoad</key><true/>\n'
@@ -82,8 +86,8 @@ af_plist_write() {
     else
       printf '<key>KeepAlive</key><true/>\n'
     fi
-    printf '<key>StandardOutPath</key><string>%s</string>\n' "$log"
-    printf '<key>StandardErrorPath</key><string>%s</string>\n' "$log"
+    printf '<key>StandardOutPath</key><string>%s</string>\n' "$(af_xml "$stdout")"
+    printf '<key>StandardErrorPath</key><string>%s</string>\n' "$(af_xml "$errlog")"
     printf '</dict></plist>\n'
   } >"$outfile"
 }
@@ -105,9 +109,10 @@ if af_is_darwin; then
   mkdir -p "$LAUNCH_DIR"
   UID_N="$(id -u)"
   DOMAIN="gui/$UID_N"
+  LOAD=1
   if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then
-    DOMAIN="user/$UID_N"
-    say "no GUI login session; LaunchAgents go in $DOMAIN and start at next console login"
+    LOAD=0
+    say "no GUI login session; wrote LaunchAgents under $LAUNCH_DIR - they start at next console login"
   fi
 
   collector=""
@@ -126,17 +131,25 @@ if af_is_darwin; then
       *)    set -- /bin/bash "$collector" ;;
     esac
     label="com.$AF_NAME.status"
-    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "$AF_STATUS_INTERVAL" "$@"
+    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "$AF_STATUS_INTERVAL" /dev/null "$@"
     labels="$labels $label"
   fi
 
   if [ -f "$AGENT_DIR/af-cost.py" ]; then
     label="com.$AF_NAME.cost"
-    # af-cost.py reads AF_COST_PRICES from the process environment, not
-    # agent.env. Source that file the way the systemd unit's EnvironmentFile
-    # does, so an override in the config still reaches a Mac worker.
-    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" 300 /bin/bash -c \
-      "set -a; [ -f \"$HOME/.config/agentfleet/agent.env\" ] && . \"$HOME/.config/agentfleet/agent.env\"; exec \"$py\" \"$AGENT_DIR/af-cost.py\""
+    # Wrapper file, not bash -c in the plist: af-cost.py reads AF_COST_PRICES
+    # from the process environment, and an inline `&&` is illegal in XML.
+    mkdir -p "$BIN_DIR"
+    cat >"$BIN_DIR/$AF_NAME-cost" <<EOF
+#!/bin/bash
+set -a
+if [ -f "$HOME/.config/agentfleet/agent.env" ]; then
+  . "$HOME/.config/agentfleet/agent.env"
+fi
+exec "$py" "$AGENT_DIR/af-cost.py"
+EOF
+    chmod +x "$BIN_DIR/$AF_NAME-cost"
+    af_plist_write "$label" "$LAUNCH_DIR/$label.plist" 300 /dev/null "$BIN_DIR/$AF_NAME-cost"
     labels="$labels $label"
   fi
 
@@ -157,6 +170,7 @@ if af_is_darwin; then
     fi
     label="com.$AF_NAME.ttyd"
     af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "" \
+      "$HOME/.cache/agentfleet/${label}.log" \
       "$(command -v ttyd)" -W -i "$TTYD_IFACE" -p "$AF_TERM_PORT" \
       tmux new -A -s "$AF_SESSION" -c "$AF_WORKDIR"
     labels="$labels $label"
@@ -164,21 +178,41 @@ if af_is_darwin; then
   fi
 
   pkill -x ttyd 2>/dev/null || true
-  for label in $labels; do
-    if af_launchd_load "$DOMAIN" "$label" "$LAUNCH_DIR/$label.plist"; then
-      say "$label: loaded ($DOMAIN)"
-    else
-      bad "$label: could not bootstrap under $DOMAIN (launchctl print $DOMAIN/$label)"
+  if [ "$LOAD" = 1 ]; then
+    for label in $labels; do
+      if af_launchd_load "$DOMAIN" "$label" "$LAUNCH_DIR/$label.plist"; then
+        say "$label: loaded ($DOMAIN)"
+      else
+        bad "$label: could not bootstrap under $DOMAIN (launchctl print $DOMAIN/$label)"
+      fi
+    done
+    sleep 2
+    for label in $labels; do
+      if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+        say "$label: registered"
+      else
+        bad "$label: not registered after load"
+      fi
+    done
+    if command -v ttyd >/dev/null 2>&1; then
+      if curl -s -m 2 -o /dev/null "http://$TTYD_IFACE:$AF_TERM_PORT/" 2>/dev/null; then
+        say "web terminal: listening on $TTYD_IFACE:$AF_TERM_PORT"
+      elif [ "$TTYD_IFACE" != "127.0.0.1" ]; then
+        say "web terminal: $TTYD_IFACE:$AF_TERM_PORT did not answer, rebinding to loopback"
+        TTYD_IFACE="127.0.0.1"
+        label="com.$AF_NAME.ttyd"
+        af_plist_write "$label" "$LAUNCH_DIR/$label.plist" "" \
+          "$HOME/.cache/agentfleet/${label}.log" \
+          "$(command -v ttyd)" -W -i "$TTYD_IFACE" -p "$AF_TERM_PORT" \
+          tmux new -A -s "$AF_SESSION" -c "$AF_WORKDIR"
+        af_launchd_load "$DOMAIN" "$label" "$LAUNCH_DIR/$label.plist" || \
+          bad "$label: loopback rebind failed"
+        say "web terminal: loopback only; reach it with ssh -L $AF_TERM_PORT:localhost:$AF_TERM_PORT"
+      else
+        bad "web terminal: nothing listening on $TTYD_IFACE:$AF_TERM_PORT"
+      fi
     fi
-  done
-  sleep 2
-  for label in $labels; do
-    if launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
-      say "$label: registered"
-    else
-      bad "$label: not registered after load"
-    fi
-  done
+  fi
   exit "$fail"
 fi
 

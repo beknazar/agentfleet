@@ -309,17 +309,19 @@ assumes it; these add to it.
 Default `1200` seconds. How long to wait for a freshly created machine to become
 usable. Generous on purpose: several first boots at once hammer the same package
 mirror, and giving up early just means giving up on a machine that was about to
-work. Readiness is probed as a capability - the user exists, sudo works, the
-dpkg lock is free - and deliberately not as cloud-init's own status, which
-reports "running" forever behind one stalled download.
+work. Readiness is probed as a capability - the user exists; on Linux, sudo works and
+the dpkg lock is free; on macOS, login is enough - and deliberately not as
+cloud-init's own status, which reports "running" forever behind one stalled
+download.
 
 ### `AF_NODE_VERSION`
-Default `22`. Installed via nvm and symlinked into `/usr/local/bin` so systemd
-units and `ssh host <cmd>` can find it, neither of which reads a login profile.
+Default `22`. Installed via nvm and symlinked into `~/.local/bin` (and
+`/usr/local/bin` on Linux) so systemd units, LaunchAgents and `ssh host <cmd>`
+can find it, none of which read a login profile.
 
 ### `AF_PKG_EXTRA`, `AF_NPM_EXTRA`
-Default empty. Extra apt packages and extra npm globals, space separated. Your
-toolchain goes here.
+Default empty. Extra apt packages (Linux) or Homebrew formulae (macOS), and
+extra npm globals, space separated. Your toolchain goes here.
 
 ---
 

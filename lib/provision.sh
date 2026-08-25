@@ -331,8 +331,15 @@ af_join_tailnet() {
     [ -n "$ts" ] || af_die "tailscale install failed on $host (set AF_TAILNET=off to run on provider addresses only)"
   fi
 
-  if af_ssh "$host" "$ts ip -4 >/dev/null 2>&1"; then
+  if af_ssh "$host" "$(af_shq "$ts") ip -4 >/dev/null 2>&1"; then
     af_log "  tailnet: already joined"
+    return 0
+  fi
+
+  # macOS: Tailscale.app is already installed; joining is a GUI/user action and
+  # must not go through sudo (this worker has no passwordless sudo).
+  if [ "$(af_ssh "$host" 'uname -s')" = Darwin ]; then
+    af_warn "Tailscale is installed on $host but not joined - open Tailscale.app, join the tailnet, then: agentfleet provision $host"
     return 0
   fi
 

@@ -50,8 +50,10 @@ fi
 # ---------------------------------------------------------------- packages
 
 if af_is_darwin; then
-  # git, jq, rsync, python3, curl ship with macOS. Homebrew fills the rest.
-  # No sudo: formulae land in /opt/homebrew (or /usr/local) owned by this user.
+  # git, rsync, curl ship with macOS. jq and python3 sometimes do (CLT / newer
+  # macOS), sometimes they are a stub that pops a GUI; brew is the one that
+  # always puts a real binary on PATH. Homebrew fills the rest. No sudo:
+  # formulae land in /opt/homebrew (or /usr/local) owned by this user.
   if ! command -v brew >/dev/null 2>&1; then
     die "no Homebrew on PATH. Install it once in a terminal on this Mac:
   /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"
@@ -59,7 +61,7 @@ then re-run: agentfleet provision"
   fi
   # Core, in the order you would miss them. Names are brew formulae, not
   # binaries (ripgrep, not rg) - brew install wants the formula.
-  CORE_FORMULAE="tmux ripgrep ttyd"
+  CORE_FORMULAE="tmux ripgrep ttyd jq python3"
   log "brew: core toolchain"
   export HOMEBREW_NO_AUTO_UPDATE=1
   export HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -185,7 +187,7 @@ if [ -n "$AF_NPM_EXTRA" ]; then
   npm install -g $AF_NPM_EXTRA >/dev/null
 fi
 
-if [ "$AF_BROWSER" = 1 ]; then
+if [ "$AF_BROWSER" = 1 ] && af_is_linux; then
   log "playwright chromium (vendor download, not a snap)"
   npm install -g playwright >/dev/null
   playwright install --with-deps chromium >/dev/null 2>&1 ||
@@ -211,8 +213,10 @@ for b in node npm npx corepack claude codex playwright; do
   elif [ -x "$HOME/.local/bin/$b" ]; then
     src="$HOME/.local/bin/$b"
   fi
-  if [ -n "$src" ] && [ "$src" != "$HOME/.local/bin/$b" ]; then
-    ln -sfn "$src" "$HOME/.local/bin/$b"
+  if [ -n "$src" ]; then
+    if [ "$src" != "$HOME/.local/bin/$b" ]; then
+      ln -sfn "$src" "$HOME/.local/bin/$b"
+    fi
     if af_is_linux; then sudo ln -sf "$src" "/usr/local/bin/$b"; fi
   fi
 done

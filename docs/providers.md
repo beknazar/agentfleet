@@ -116,9 +116,10 @@ agentfleet's fault:
    The address may not be answering yet - `af_wait_ready` polls for up to
    `AF_PROVISION_TIMEOUT` seconds - but it must be the right one and it should be
    stable across a stop/start, because the generated ssh config caches it.
-2. `AF_USER` exists on it, `AF_KEY.pub` is in that user's `authorized_keys`, and
-   that user has **passwordless sudo**. The readiness probe checks exactly this,
-   plus a free dpkg lock, and nothing else.
+2. `AF_USER` exists on it and `AF_KEY.pub` is in that user's `authorized_keys`.
+   On Linux the user also has **passwordless sudo**; the readiness probe checks
+   that plus a free dpkg lock. On macOS provisioning is user-level (Homebrew +
+   LaunchAgents) and sudo is not required.
 3. It runs Debian or Ubuntu with `apt`, or macOS with Homebrew.
    `agent/bootstrap.sh` says so out loud and refuses otherwise. macOS workers
    do not need passwordless sudo.

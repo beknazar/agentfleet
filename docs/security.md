@@ -179,7 +179,7 @@ The consequences follow from that, so plan for them rather than being surprised:
   needs; that is acceptable on a single-tenant box and nowhere else.
 - **The web terminal is a passwordless shell.** `ttyd` runs writable, so anyone
   who can reach `AF_TERM_PORT` gets a shell as `AF_USER`. Provisioning binds it
-  to the `tailscale0` interface, or to loopback when the machine has no tailnet,
+  to the `tailscale0` interface (or the tailnet IPv4 on macOS), or to loopback when the machine has no tailnet,
   in which case you reach it with `ssh -L 7681:localhost:7681 <host>`.
 - **noVNC has no password either.** `AF_VNC_BIND` defaults to `0.0.0.0`, which is
   only safe because the machines are meant to be unreachable from the internet.
